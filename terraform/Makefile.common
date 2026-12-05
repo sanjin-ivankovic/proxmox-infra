@@ -1,0 +1,127 @@
+# Shared targets for the units (lxc, talos, unifi, backup, vault). Each unit's
+# Makefile sets its variables and includes this file. Every recipe runs tofu
+# through scripts/tofu.py, which adds the unit's secrets from HashiCorp Vault
+# to plan, apply, import and the like; run `vault login -method=userpass`
+# first. State commands need no Vault.
+#
+# The Proxmox units (lxc, talos) also include Makefile.hosts for the import
+# and SSH targets.
+
+TOFU := ../../scripts/tofu.py
+
+# $(call TF_KV_GET,<path>,<field>) prints one field of kv/terraform/<path>.
+# Used inside $(...) only, never echoed. Needs `vault login`.
+TF_KV_GET = vault kv get -address=https://vault.example.com:8200 -mount=kv -field=$(2) terraform/$(1)
+
+BACKUP_DIR     := generated/backups
+NODE           ?= pve
+
+.DEFAULT_GOAL := help
+
+.PHONY: help init init-reconfigure plan plan-out apply \
+	apply-target destroy-target validate fmt fmt-check refresh output \
+	state-list state-show state-rm state-mv state-pull backup-state \
+	restore-state taint untaint drift-detect clean
+
+help: ## Show targets
+	@grep -hE '^[a-zA-Z0-9_$$()-]+:.*## ' $(MAKEFILE_LIST) \
+	  | sed -e 's/^$$(IMPORT_TARGET)/$(IMPORT_TARGET)/' -e 's/^$$(REIMPORT_TARGET)/$(REIMPORT_TARGET)/' \
+	  | awk -F':.*## ' '{printf "  %-20s %s\n", $$1, $$2}'
+
+init: ## tofu init (with -upgrade)
+	@$(TOFU) init -input=false -upgrade
+
+# Needed once per unit after a change to its backend.tf; with the bucket and
+# key unchanged, state is not touched.
+init-reconfigure: ## tofu init -reconfigure
+	@$(TOFU) init -input=false -reconfigure
+
+plan: ## Plan against the live infrastructure
+	@$(TOFU) plan -input=false
+
+plan-out: ## Plan and save it under generated/plans/
+	@mkdir -p generated/plans
+	@$(TOFU) plan -input=false -out="$(CURDIR)/generated/plans/plan-$$(date +%Y%m%d-%H%M%S).tfplan"
+
+apply: ## Apply (asks for confirmation)
+	@$(TOFU) apply -input=false
+
+# Non-interactive: echo yes | make apply-target TARGET="'addr1' -target='addr2'"
+apply-target: ## Apply one address: make apply-target TARGET='<addr>'
+	@test -n "$(TARGET)" || { echo "usage: make apply-target TARGET='<addr>'"; exit 1; }
+	@$(TOFU) apply -input=false -target=$(TARGET)
+
+destroy-target: ## Destroy one address: make destroy-target TARGET='<addr>'
+	@test -n "$(TARGET)" || { echo "usage: make destroy-target TARGET='<addr>'"; exit 1; }
+	@$(TOFU) destroy -input=false -target=$(TARGET)
+
+validate: ## fmt check + validate
+	@tofu fmt -check -recursive .
+	@$(TOFU) validate
+
+fmt: ## Format
+	@tofu fmt -recursive .
+
+fmt-check: ## Fail when files are not formatted
+	@tofu fmt -check -recursive -diff .
+
+refresh: ## Refresh state from the live infrastructure
+	@$(TOFU) refresh -input=false
+
+output: ## Show outputs (OUTPUT=<name> for one, as JSON)
+	@if [ -n "$(OUTPUT)" ]; then $(TOFU) output -json $(OUTPUT); else $(TOFU) output; fi
+
+state-list: ## List managed addresses
+	@$(TOFU) state list
+
+state-show: ## Show one address: make state-show RESOURCE='<addr>'
+	@test -n "$(RESOURCE)" || { echo "usage: make state-show RESOURCE='<addr>'"; exit 1; }
+	@$(TOFU) state show '$(RESOURCE)'
+
+# RESOURCE=<hostname> removes every address keyed by that hostname. The guest
+# itself is never touched.
+state-rm: backup-state ## Drop from state, keep the guest: make state-rm RESOURCE=<hostname|addr>
+	@test -n "$(RESOURCE)" || { echo "usage: make state-rm RESOURCE=<hostname|addr>"; exit 1; }
+	@if echo '$(RESOURCE)' | grep -qE '^[a-zA-Z0-9_-]+$$'; then \
+	  addrs=$$($(TOFU) state list | grep -F '["$(RESOURCE)"]'); \
+	else addrs='$(RESOURCE)'; fi; \
+	test -n "$$addrs" || { echo "nothing in state for $(RESOURCE)"; exit 1; }; \
+	echo "$$addrs"; read -p "Type 'yes' to remove these from state: " c && [ "$$c" = yes ] || exit 1; \
+	echo "$$addrs" | while read -r a; do $(TOFU) state rm "$$a"; done
+
+state-mv: backup-state ## Rename an address: make state-mv FROM='<addr>' TO='<addr>'
+	@test -n "$(FROM)" -a -n "$(TO)" || { echo "usage: make state-mv FROM='<addr>' TO='<addr>'"; exit 1; }
+	@$(TOFU) state mv '$(FROM)' '$(TO)'
+
+state-pull: ## Print remote state to stdout
+	@$(TOFU) state pull
+
+backup-state: ## Save remote state under generated/backups/
+	@mkdir -p $(BACKUP_DIR)
+	@f="$(BACKUP_DIR)/terraform.tfstate.$$(date +%Y%m%d-%H%M%S).backup"; \
+	$(TOFU) state pull > "$$f" && echo "state backed up to $$f"
+
+restore-state: ## Last resort: push a backup: make restore-state FILE=<backup>
+	@test -n "$(FILE)" || { echo "usage: make restore-state FILE=$(BACKUP_DIR)/<file>"; exit 1; }
+	@read -p "Type 'yes' to overwrite remote state with $(FILE): " c && [ "$$c" = yes ] || exit 1
+	@$(TOFU) state push '$(FILE)'
+
+taint: ## Force recreation: make taint RESOURCE='<addr>'
+	@test -n "$(RESOURCE)" || { echo "usage: make taint RESOURCE='<addr>'"; exit 1; }
+	@$(TOFU) taint '$(RESOURCE)'
+
+untaint: ## Undo taint: make untaint RESOURCE='<addr>'
+	@test -n "$(RESOURCE)" || { echo "usage: make untaint RESOURCE='<addr>'"; exit 1; }
+	@$(TOFU) untaint '$(RESOURCE)'
+
+# The homelab MCP drift tool runs this and reads both the exit code (2) and
+# the "drift detected" text; keep them.
+drift-detect: ## Plan with -detailed-exitcode: 0 clean, 2 drift
+	@$(TOFU) plan -input=false -detailed-exitcode; rc=$$?; \
+	if [ $$rc -eq 0 ]; then echo "No drift detected"; \
+	elif [ $$rc -eq 2 ]; then echo "Configuration drift detected!"; exit 2; \
+	else exit $$rc; fi
+
+clean: ## Remove local caches and saved plans (never state backups)
+	@find . -type d -name .terraform -prune -exec rm -rf {} + 2>/dev/null || true
+	@find generated/plans -name '*.tfplan' -delete 2>/dev/null || true
