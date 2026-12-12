@@ -1,0 +1,16 @@
+terraform {
+  required_version = ">= 1.5.0"
+
+  required_providers {
+    proxmox = {
+      source  = "bpg/proxmox"
+      version = "~> 0.125"
+    }
+  }
+}
+
+provider "proxmox" {
+  endpoint  = replace(var.proxmox_api_url, "/api2/json", "")
+  api_token = "${var.proxmox_api_token_id}=${var.proxmox_api_token_secret}"
+  insecure  = true
+}
