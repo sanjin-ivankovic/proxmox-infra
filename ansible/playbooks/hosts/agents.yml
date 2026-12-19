@@ -1,0 +1,15 @@
+---
+# Agents — Komodo Core, Komodo Periphery and the monitoring agent at their
+# pinned versions on every host. Semaphore runs it weekly ("Hosts: Agents"),
+# so a merged Renovate pin bump reaches the fleet without a manual run.
+# Core comes first: Periphery connects to Core, and Renovate's `komodo` group
+# bumps both pins in the same MR.
+
+- name: Import Komodo Core
+  ansible.builtin.import_playbook: ../komodo/core.yml
+
+- name: Import Komodo Periphery
+  ansible.builtin.import_playbook: ../komodo/periphery.yml
+
+- name: Import the monitoring agent
+  ansible.builtin.import_playbook: monitoring-agent.yml
