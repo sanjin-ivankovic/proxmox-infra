@@ -1,0 +1,14 @@
+---
+# ansible/roles/komodo_core/handlers/main.yml
+
+# core.config.toml is a bind mount: `present` sees an unchanged compose spec and
+# leaves the running container alone, so Core keeps the old config. Recreate
+# the core service only (postgres/ferretdb untouched).
+- name: Recreate Komodo Core service
+  community.docker.docker_compose_v2:
+    project_src: "{{ komodo_core_dir }}"
+    state: present
+    services:
+      - core
+    recreate: always
+  listen: recreate komodo core

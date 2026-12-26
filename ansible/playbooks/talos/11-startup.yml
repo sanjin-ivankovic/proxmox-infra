@@ -1,0 +1,163 @@
+---
+# ============================================================================
+# Start Talos Cluster After Shutdown
+# ============================================================================
+# Starts Talos VMs via Proxmox and waits for cluster to become ready.
+# Control planes are started first to establish quorum, then workers.
+#
+# Usage:
+#   make -C ansible/talos startup
+#
+# Works for a cold start after `make shutdown` and after a Proxmox host
+# reboot, when the control planes are already running and only the workers
+# are off.
+# ============================================================================
+
+- name: Start Talos control plane VMs first
+  hosts: controlplane
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+  connection: local
+  any_errors_fatal: true
+
+  tasks:
+    - name: Check control plane VM status - VMID {{ vmid }}
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/current"
+        method: GET
+        headers:
+          Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+        validate_certs: false
+        status_code: [200]
+      register: vm_status
+      delegate_to: localhost
+
+    # Proxmox starts the control-plane VMs itself after a host reboot
+    # (onboot = true); starting a running VM is an API error.
+    - name: Start control plane VM on Proxmox - VMID {{ vmid }}
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/start"
+        method: POST
+        headers:
+          Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+        validate_certs: false
+        status_code: [200]
+      register: start_result
+      delegate_to: localhost
+      when: vm_status.json.data.status != 'running'
+
+    - name: Wait for Talos API to become available
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 50000
+        delay: 20
+        timeout: 300
+      delegate_to: localhost
+
+    # Not `talosctl health`: it covers the whole cluster and cannot pass while
+    # the workers are still off.
+    - name: Wait for all etcd members to report healthy
+      ansible.builtin.command:
+        cmd: >
+          talosctl etcd status
+          --talosconfig {{ talos_config_file }}
+          --nodes {{ groups['controlplane'] | map('extract', hostvars, 'ansible_host') | join(',') }}
+          --endpoints {{ ansible_host }}
+      register: etcd_status
+      changed_when: false
+      until: >-
+        etcd_status.rc == 0 and
+        (etcd_status.stdout_lines[1:] | length) == (groups['controlplane'] | length)
+      retries: 40
+      delay: 15
+      delegate_to: localhost
+      run_once: true
+
+    - name: Wait for the Kubernetes API to be ready
+      ansible.builtin.command:
+        cmd: kubectl --kubeconfig {{ talos_kubeconfig_file }} get --raw=/readyz
+      register: api_ready
+      changed_when: false
+      until: api_ready.rc == 0
+      retries: 40
+      delay: 15
+      delegate_to: localhost
+      run_once: true
+
+    - name: Display control plane startup status
+      ansible.builtin.debug:
+        msg: "✓ {{ inventory_hostname }} (control plane) started"
+
+- name: Start Talos worker VMs
+  hosts: workers
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+  connection: local
+  any_errors_fatal: true
+
+  tasks:
+    - name: Check worker VM status - VMID {{ vmid }}
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/current"
+        method: GET
+        headers:
+          Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+        validate_certs: false
+        status_code: [200]
+      register: vm_status
+      delegate_to: localhost
+
+    # Starting a running VM is an API error.
+    - name: Start worker VM on Proxmox - VMID {{ vmid }}
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/start"
+        method: POST
+        headers:
+          Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+        validate_certs: false
+        status_code: [200]
+      register: start_result
+      delegate_to: localhost
+      when: vm_status.json.data.status != 'running'
+
+    - name: Wait for Talos API to become available
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 50000
+        delay: 20
+        timeout: 300
+      delegate_to: localhost
+
+    - name: Wait for the node to be Ready
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }}
+          wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=600s
+      changed_when: false
+      delegate_to: localhost
+
+    # `make shutdown` leaves the workers cordoned.
+    - name: Uncordon node
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }} uncordon {{ inventory_hostname }}
+      register: uncordon_result
+      changed_when: "'already uncordoned' not in uncordon_result.stdout"
+      delegate_to: localhost
+
+    - name: Display worker startup status
+      ansible.builtin.debug:
+        msg: "✓ {{ inventory_hostname }} (worker) started and Ready"
+
+- name: Verify the cluster after startup
+  hosts: localhost
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+
+  tasks:
+    - name: Wait for the whole cluster to be healthy
+      ansible.builtin.include_role:
+        name: talos_cluster
+        tasks_from: health_check
+      vars:
+        talos_cluster_health_wait_timeout: 10m

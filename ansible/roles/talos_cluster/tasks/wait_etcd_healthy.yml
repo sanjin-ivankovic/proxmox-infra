@@ -1,0 +1,29 @@
+---
+# ============================================================================
+# Talos Cluster Role - Wait for etcd
+# ============================================================================
+# Waits up to 10 minutes until every control plane answers `talosctl etcd
+# status`. Reached through talos_upgrade_endpoint (Talos inventory), a control
+# plane other than the node being worked on.
+#
+# Usage:
+#   - ansible.builtin.import_role:
+#       name: talos_cluster
+#       tasks_from: wait_etcd_healthy
+# ============================================================================
+
+- name: Wait for all etcd members to report healthy
+  ansible.builtin.command:
+    cmd: >
+      talosctl etcd status
+      --talosconfig {{ talos_config_file }}
+      --nodes {{ groups['controlplane'] | map('extract', hostvars, 'ansible_host') | join(',') }}
+      --endpoints {{ talos_upgrade_endpoint }}
+  register: talos_cluster_etcd_status
+  changed_when: false
+  until: >-
+    talos_cluster_etcd_status.rc == 0 and
+    (talos_cluster_etcd_status.stdout_lines[1:] | length) == (groups['controlplane'] | length)
+  retries: 40
+  delay: 15
+  delegate_to: localhost

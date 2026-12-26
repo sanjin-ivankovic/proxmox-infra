@@ -1,0 +1,10 @@
+---
+# ansible/inventory/group_vars/authoritative.yml
+# Komodo Periphery secrets for the Technitium pair (technitium-1, technitium-2; the group
+# is their Proxmox tag), from kv/proxmox-infra/technitium
+# (group_vars/all/secrets.yml), rendered into each host's periphery.config.toml
+# by `make -C ansible periphery-config HOST=<host>`. Stacks reference them as
+# [[NAME]].
+
+komodo_periphery_secrets:
+  DNS_SERVER_ADMIN_PASSWORD: "{{ kv_technitium.admin_password }}"

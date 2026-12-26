@@ -1,0 +1,35 @@
+---
+# Shutdown — graceful scheduled shutdown (DESTRUCTIVE). Targets every host
+# unless limited, so it needs an explicit confirmation:
+#
+#   ansible-playbook playbooks/hosts/shutdown.yml --limit <host> -e shutdown_confirm=true
+
+- name: Graceful Shutdown Hosts
+  hosts: "{{ target | default('all') }}"
+  become: true
+  gather_facts: false
+  vars:
+    shutdown_delay: 1 # minutes
+
+  any_errors_fatal: true
+
+  tasks:
+    - name: Require explicit confirmation
+      ansible.builtin.assert:
+        that: shutdown_confirm | default(false) | bool
+        fail_msg: >-
+          This shuts down {{ ansible_play_hosts_all | join(', ') }}.
+          Confirm with -e shutdown_confirm=true.
+        quiet: true
+      run_once: true
+
+    - name: Skip excluded hosts
+      ansible.builtin.import_tasks: tasks/skip-excluded.yml
+
+    - name: Shutdown host
+      ansible.builtin.command: shutdown -h +{{ shutdown_delay }} "System shutting down via Ansible"
+      changed_when: true
+
+    - name: Display shutdown confirmation
+      ansible.builtin.debug:
+        msg: '✓ Shutdown initiated for {{ inventory_hostname }} (scheduled in {{ shutdown_delay }} minute)'

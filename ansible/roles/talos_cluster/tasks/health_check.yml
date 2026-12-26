@@ -1,0 +1,35 @@
+---
+# ============================================================================
+# Talos Cluster Role - Cluster Health Check
+# ============================================================================
+# Runs `talosctl health` once for the whole cluster. The check exists only on
+# control plane nodes (a worker answers "Unimplemented"), so it goes through
+# one of them and covers every node of the `controlplane` and `workers`
+# inventory groups.
+#
+# Variables:
+#   - talos_cluster_health_wait_timeout: Timeout for health check (default: 5m)
+#   - talos_cluster_health_fail: false only registers
+#     talos_cluster_health_result, for a caller that reports it with other
+#     checks and fails afterwards (default: true)
+#
+# Usage:
+#   - ansible.builtin.include_role:
+#       name: talos_cluster
+#       tasks_from: health_check
+# ============================================================================
+
+- name: Check health of the Talos cluster
+  ansible.builtin.command:
+    cmd: >
+      talosctl health
+      --talosconfig {{ talos_config_file }}
+      --nodes {{ hostvars[groups['controlplane'][0]].ansible_host }}
+      --endpoints {{ hostvars[groups['controlplane'][0]].ansible_host }}
+      --control-plane-nodes {{ groups['controlplane'] | map('extract', hostvars, 'ansible_host') | join(',') }}
+      --worker-nodes {{ groups['workers'] | map('extract', hostvars, 'ansible_host') | join(',') }}
+      --wait-timeout {{ talos_cluster_health_wait_timeout }}
+  register: talos_cluster_health_result
+  changed_when: false
+  failed_when: talos_cluster_health_fail and talos_cluster_health_result.rc != 0
+  delegate_to: localhost

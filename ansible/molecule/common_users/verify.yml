@@ -1,0 +1,58 @@
+---
+# Verify: assert common_users created the admin user with sudo + ssh key.
+- name: Verify
+  hosts: all
+  become: true
+  vars:
+    common_users_user: testadmin
+  tasks:
+    - name: Get the admin user entry
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ common_users_user }}"
+
+    - name: Assert the user exists with a bash shell
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.getent_passwd[common_users_user][5] == '/bin/bash'
+        fail_msg: "common_users did not create {{ common_users_user }} correctly"
+
+    - name: Read the user's groups
+      ansible.builtin.command: "id -nG {{ common_users_user }}"
+      register: user_groups
+      changed_when: false
+
+    - name: Assert the user is in the admin groups
+      ansible.builtin.assert:
+        that:
+          - "['sudo', 'adm', 'systemd-journal'] is subset(user_groups.stdout.split())"
+        fail_msg: "groups of {{ common_users_user }}: {{ user_groups.stdout }}"
+
+    - name: Read the sudoers drop-in
+      ansible.builtin.slurp:
+        src: "/etc/sudoers.d/{{ common_users_user }}"
+      register: sudoers
+
+    # split() ignores spacing, which is up to community.general.sudoers.
+    - name: Assert the drop-in grants exactly passwordless ALL
+      ansible.builtin.assert:
+        that:
+          - (sudoers.content | b64decode).split() == [common_users_user, 'ALL=NOPASSWD:', 'ALL']
+        fail_msg: "unexpected sudoers rule: {{ sudoers.content | b64decode }}"
+
+    - name: Check the files in the user's home
+      ansible.builtin.stat:
+        path: "/home/{{ common_users_user }}/{{ item }}"
+      loop: [.ssh, .ssh/authorized_keys, .bash_aliases]
+      register: home_files
+
+    - name: Assert the home files have the right owner and mode
+      ansible.builtin.assert:
+        that:
+          - item.0.stat.exists
+          - item.0.stat.pw_name == common_users_user
+          - item.0.stat.mode == item.1
+        fail_msg: "{{ item.0.item }} is missing or has the wrong owner or mode"
+      loop: "{{ home_files.results | zip(['0700', '0600', '0644']) | list }}"
+      loop_control:
+        label: "{{ item.0.item }}"

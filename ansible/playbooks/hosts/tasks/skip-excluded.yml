@@ -1,0 +1,20 @@
+---
+# ansible/playbooks/hosts/tasks/skip-excluded.yml
+# First task of the plays that take a host or its containers down. Ends the
+# play for the hosts in os_patch_excluded_hosts: semaphore runs the automation,
+# and a restart seals Vault. Ends it rather than failing, so a fleet run carries
+# on with the other hosts.
+
+- name: Report an excluded host
+  ansible.builtin.debug:
+    msg: >-
+      Skipping {{ inventory_hostname }}: it is in os_patch_excluded_hosts
+      (group_vars/all/patching.yml). To include it anyway, pass
+      -e include_excluded_hosts=true.
+  when: &excluded
+    - inventory_hostname in os_patch_excluded_hosts
+    - not include_excluded_hosts | default(false) | bool
+
+- name: End the play for an excluded host
+  ansible.builtin.meta: end_host
+  when: *excluded

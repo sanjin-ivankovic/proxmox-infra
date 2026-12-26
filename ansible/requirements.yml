@@ -1,0 +1,27 @@
+---
+# Ansible Galaxy Collections
+# Version ranges: community.general stays within one minor release, the other
+# collections within one major. Renovate opens an MR when a release falls
+# outside its range.
+
+collections:
+  # General-purpose modules (docker, systemd, git, etc.)
+  - name: community.general
+    version: ">=14.1.0,<14.2.0"
+    source: https://galaxy.ansible.com/api/
+
+  # POSIX-specific modules (mount, authorized_key, sysctl, etc.)
+  - name: ansible.posix
+    version: ">=2.1.0,<3.0.0"
+    source: https://galaxy.ansible.com/api/
+
+  # Docker / docker-compose modules for the Komodo Core host deploy
+  - name: community.docker
+    version: ">=5.2.1,<6.0.0"
+    source: https://galaxy.ansible.com/api/
+
+  # Secrets from HashiCorp Vault (group_vars/all/secrets.yml); needs the
+  # hvac Python library next to ansible.
+  - name: community.hashi_vault
+    version: ">=7.1.0,<8.0.0"
+    source: https://galaxy.ansible.com/api/

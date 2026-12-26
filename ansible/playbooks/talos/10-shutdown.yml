@@ -1,0 +1,162 @@
+---
+# ============================================================================
+# Gracefully Shutdown Talos Cluster
+# ============================================================================
+# Stops the workloads that use volumes, waits for Longhorn to detach every
+# volume, then powers off the workers and after them the control planes.
+# Use before Proxmox host maintenance; `make startup` brings the cluster back.
+#
+# Draining node by node cannot empty a cluster: Longhorn's
+# block-if-contains-last-replica policy holds the drain of the last worker,
+# because no other node has a healthy replica left. Detached volumes are what
+# makes the power-off safe, so that is the gate here.
+#
+# Usage:
+#   make -C ansible/talos shutdown
+# ============================================================================
+
+- name: Stop workloads and detach all volumes
+  hosts: localhost
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+
+  tasks:
+    # The power-off below reads the VM state from Proxmox. Without a Vault login
+    # or a working API token that must fail here, while the workloads still run.
+    - name: Check access to the Proxmox API
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ hostvars[item].vmid }}/status/current"
+        method: GET
+        headers:
+          Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+        validate_certs: false
+        status_code: [200]
+      loop: "{{ groups['talos'] }}"
+
+    # Cordoned first: the controllers recreate every deleted pod, and it must
+    # stay Pending instead of attaching its volume again.
+    - name: Cordon all workers
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }}
+          cordon {{ groups['workers'] | join(' ') }}
+      changed_when: true
+
+    - name: List pods
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }} get pods -A
+          --field-selector=status.phase!=Succeeded,status.phase!=Failed
+          -o json
+      register: pods
+      changed_when: false
+
+    # --wait=false: each pod still gets its full termination grace period; the
+    # next task waits for all of them together.
+    - name: Stop pods that use a volume
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }}
+          -n {{ item.metadata.namespace }} delete pod {{ item.metadata.name }}
+          --wait=false --ignore-not-found
+      changed_when: true
+      loop: >-
+        {{ (pods.stdout | from_json)['items']
+           | selectattr('spec.nodeName', 'defined')
+           | selectattr('spec.volumes', 'defined')
+           | selectattr('spec.volumes', 'search', 'persistentVolumeClaim') }}
+      loop_control:
+        label: "{{ item.metadata.namespace }}/{{ item.metadata.name }}"
+
+    - name: Wait for all volumes to detach
+      block:
+        # 15 minutes: Prometheus alone may take its 10-minute grace period.
+        - name: Wait until Longhorn reports every volume detached
+          ansible.builtin.command:
+            cmd: >
+              kubectl --kubeconfig {{ talos_kubeconfig_file }}
+              -n longhorn-system get volumes.longhorn.io
+              -o 'jsonpath={range .items[*]}{.metadata.name}{" "}{.status.state}{" "}
+              {.status.kubernetesStatus.namespace}/{.status.kubernetesStatus.pvcName}{"\n"}{end}'
+          register: volumes
+          changed_when: false
+          until: >-
+            volumes.rc == 0 and
+            (volumes.stdout_lines | reject('search', ' detached ') | list | length) == 0
+          retries: 90
+          delay: 10
+      rescue:
+        - name: Stop before any node is powered off
+          ansible.builtin.fail:
+            msg: |
+              Not every volume detached, so no node was powered off.
+              Still in use:
+              {{ volumes.stdout_lines | default([]) | reject('search', ' detached ') | join('\n') }}
+              {{ volumes.stderr | default('') }}
+
+              The workers are cordoned. Stop the pods holding these volumes and
+              run the shutdown again, or go back to normal operation with:
+                kubectl uncordon {{ groups['workers'] | join(' ') }}
+
+# reverse_inventory: the inventory lists the control planes first, and they must
+# stay up until every worker is off.
+- name: Power off Talos nodes, workers before control planes
+  hosts: talos
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+  connection: local
+  order: reverse_inventory
+  serial: 1
+  # A node that stays up stops the run before the next one goes down.
+  any_errors_fatal: true
+
+  tasks:
+    # A node that an earlier, interrupted run powered off has no Talos API.
+    - name: Check VM status - VMID {{ vmid }}
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/current"
+        method: GET
+        headers:
+          Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+        validate_certs: false
+        status_code: [200]
+      register: vm_status
+      delegate_to: localhost
+
+    # --force skips Talos' own cordon and drain. That drain would block on the
+    # last worker (see above) and on the last control planes, where etcd has
+    # lost quorum and the Kubernetes API is gone; Talos then aborts the
+    # shutdown and the node stays up. Pods are still stopped before power-off.
+    - name: Shut down node via Talos API - {{ inventory_hostname }}
+      ansible.builtin.command:
+        cmd: >
+          talosctl shutdown
+          --talosconfig {{ talos_config_file }}
+          --nodes {{ ansible_host }}
+          --endpoints {{ ansible_host }}
+          --force
+          --wait=false
+      environment:
+        TALOSCONFIG: "{{ talos_config_file }}"
+      changed_when: true
+      delegate_to: localhost
+      when: vm_status.json.data.status != 'stopped'
+
+    - name: Wait until Proxmox reports the VM stopped - VMID {{ vmid }}
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/current"
+        method: GET
+        headers:
+          Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+        validate_certs: false
+        status_code: [200]
+      register: vm_stopped
+      until: vm_stopped.json.data.status | default('') == 'stopped'
+      retries: 60
+      delay: 10
+      delegate_to: localhost
+
+    - name: Display shutdown status
+      ansible.builtin.debug:
+        msg: "✓ {{ inventory_hostname }} is powered off"

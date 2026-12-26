@@ -1,0 +1,139 @@
+---
+# ============================================================================
+# Reset Talos Cluster
+# ============================================================================
+# DESTRUCTIVE: Completely resets the cluster, wiping all data.
+# Workers are reset first, then control planes.
+#
+# This will:
+#   - Reset all Kubernetes state
+#   - Wipe etcd data
+#   - Reset all node configurations
+#   - Revert nodes to maintenance mode
+#
+# After reset, you'll need to:
+#   1. Re-apply configs: make apply-configs
+#   2. Re-bootstrap cluster: make bootstrap
+#
+# Usage:
+#   make -C ansible/talos reset  # Will prompt for confirmation
+# ============================================================================
+
+- name: Confirm cluster reset
+  hosts: localhost
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+
+  tasks:
+    - name: Display warning
+      ansible.builtin.debug:
+        msg: |
+          ⚠️  WARNING: This will COMPLETELY RESET the Talos cluster!
+
+          This operation will:
+            - Destroy all Kubernetes resources
+            - Wipe etcd data on control planes
+            - Reset all node configurations
+            - Revert nodes to maintenance mode
+
+          You will need to re-apply configs and re-bootstrap the cluster.
+
+          This action CANNOT be undone!
+
+    - name: Require confirmation
+      ansible.builtin.pause:
+        prompt: "Type 'yes' to proceed with cluster reset"
+      register: confirmation
+
+    - name: Abort if not confirmed
+      ansible.builtin.fail:
+        msg: "Reset aborted - confirmation not received"
+      when: confirmation.user_input != 'yes'
+
+# reverse_inventory: the inventory lists the control planes first; the workers
+# go first here.
+- name: Reset Talos nodes, workers before control planes
+  hosts: talos
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+  connection: local
+  order: reverse_inventory
+  serial: 1
+  # A node that does not reset stops the run.
+  any_errors_fatal: true
+
+  tasks:
+    # Only a node in maintenance mode answers without a client certificate. One
+    # that an earlier, interrupted run reset is skipped.
+    - name: Check whether the node is already in maintenance mode
+      ansible.builtin.command:
+        cmd: >
+          talosctl get disks
+          --nodes {{ ansible_host }}
+          --endpoints {{ ansible_host }}
+          --insecure
+      register: maintenance_before
+      changed_when: false
+      failed_when: false
+      delegate_to: localhost
+
+    # --graceful=false: a graceful reset makes each control plane leave etcd,
+    # which the last member cannot do, so that node would never be reset.
+    # Draining is pointless when every node is wiped.
+    - name: Reset node - {{ inventory_hostname }}
+      ansible.builtin.command:
+        cmd: >
+          talosctl reset
+          --talosconfig {{ talos_config_file }}
+          --nodes {{ ansible_host }}
+          --endpoints {{ ansible_host }}
+          --graceful=false
+          --reboot
+          --wait=false
+      environment:
+        TALOSCONFIG: "{{ talos_config_file }}"
+      changed_when: true
+      delegate_to: localhost
+      when: maintenance_before.rc != 0
+
+    - name: Wait for the node to come back in maintenance mode
+      ansible.builtin.command:
+        cmd: >
+          talosctl get disks
+          --nodes {{ ansible_host }}
+          --endpoints {{ ansible_host }}
+          --insecure
+      register: maintenance_after
+      changed_when: false
+      until: maintenance_after.rc == 0
+      retries: 60
+      delay: 10
+      delegate_to: localhost
+
+    - name: Display reset status
+      ansible.builtin.debug:
+        msg: "✓ {{ inventory_hostname }} is reset and in maintenance mode"
+
+- name: Display next steps
+  hosts: localhost
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+
+  tasks:
+    - name: Final summary
+      ansible.builtin.debug:
+        msg: |
+          ============================================================================
+          ✓ Talos Cluster Reset Complete
+          ============================================================================
+
+          All nodes have been reset to maintenance mode.
+
+          Next steps to rebuild the cluster:
+          1. Re-apply configurations and bootstrap the cluster:
+               make -C ansible/talos bootstrap
+          2. Verify cluster health:
+               make -C ansible/talos verify
+
+          Note: All previous cluster data has been permanently destroyed.
+          ============================================================================

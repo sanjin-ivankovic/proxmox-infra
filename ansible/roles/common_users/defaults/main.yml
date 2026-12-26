@@ -1,0 +1,27 @@
+---
+# ansible/roles/common_users/defaults/main.yml
+
+# User configuration
+common_users_user: "{{ user | default('maintainer') }}"
+common_users_user_shell: "/bin/bash"
+common_users_user_password_hash: null
+common_users_user_comment: "System Administrator"
+
+# Additional groups
+common_users_groups:
+  - sudo
+  - adm
+  - systemd-journal
+
+# Sudo configuration
+common_users_sudo_nopassword: true
+common_users_sudo_commands: "ALL"
+
+# SSH configuration
+common_users_root_ssh_keys_path: "/root/.ssh/authorized_keys"
+
+# Bash configuration
+common_users_deploy_bash_aliases: true
+
+# Security
+common_users_lock_root_account: true
