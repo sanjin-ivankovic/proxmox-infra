@@ -1,0 +1,14 @@
+---
+# Node-specific patch for talos-cp-2
+apiVersion: v1alpha1
+kind: LinkConfig
+name: ens18
+addresses:
+  - address: 10.140.0.42/24
+routes:
+  - gateway: 10.140.0.1
+---
+apiVersion: v1alpha1
+kind: HostnameConfig
+hostname: talos-cp-2
+auto: off

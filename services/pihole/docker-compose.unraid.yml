@@ -1,0 +1,51 @@
+---
+# Overlay for the Pi-hole on Unraid (stack pihole-3), on top of
+# docker-compose.yml. The two LXCs give Pi-hole the host network; Unraid's web
+# UI and libvirt's dnsmasq already hold ports 80 and 53 there, so this one
+# runs on a bridge and publishes its ports on Unraid's LAN address.
+# restart is always: Unraid runs docker stop on every container when it shuts
+# down, and unless-stopped would leave them down after the reboot.
+
+services:
+  pihole:
+    network_mode: !reset null
+    restart: always
+    # Both addresses are fixed: a Pi-hole that starts first after a reboot
+    # would otherwise be handed Unbound's, and Unbound would not start.
+    networks:
+      dns:
+        ipv4_address: 172.31.53.3
+    # Bound to one address: 0.0.0.0:53 would clash with libvirt's dnsmasq.
+    ports:
+      - "10.130.0.30:53:53/tcp"
+      - "10.130.0.30:53:53/udp"
+      - "10.130.0.30:8053:80/tcp"
+    environment:
+      FTLCONF_dns_upstreams: "172.31.53.2#5335"
+    # Icon and link in Unraid's Docker view, which stretches icons to a square.
+    labels:
+      net.unraid.docker.icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/pi-hole.png
+      net.unraid.docker.webui: https://pihole3.example.com/admin
+
+  unbound:
+    network_mode: !reset null
+    restart: always
+    networks:
+      dns:
+        # dnsmasq takes upstreams by address, not by container name.
+        ipv4_address: 172.31.53.2
+    # unbound.sh refuses to start with 512 MiB or less.
+    mem_limit: 768m
+    labels:
+      net.unraid.docker.icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/unbound.png
+    volumes:
+      # unbound.conf includes this path. The overlay file adds the bridge
+      # interface and then includes the shared forward-records.conf.
+      - ./unbound-bridge.conf:/opt/unbound/etc/unbound/forward-records.conf:ro
+      - ../../docker/unbound/data/opt/unbound/etc/unbound/forward-records.conf:/opt/unbound/etc/unbound/quad9.conf:ro
+
+networks:
+  dns:
+    ipam:
+      config:
+        - subnet: 172.31.53.0/28

@@ -1,0 +1,108 @@
+# Ansible: lint, playbook syntax and role docs, molecule role tests. The two
+# test jobs rerun when this file changes.
+#
+# Included by .gitlab-ci.yml. YAML anchors do not cross files.
+
+lint:ansible:
+  stage: lint
+  image: $CI_IMAGE
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &ansible-changes
+        - ansible/**/*
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *ansible-changes
+  variables:
+    ANSIBLE_ROLES_PATH: ansible/roles
+    # ansible-lint loads every callback plugin, so ansible-core reports its own
+    # deprecated ones (oneline, tree), which nothing here uses.
+    ANSIBLE_DEPRECATION_WARNINGS: "False"
+    PYTHONWARNINGS: "ignore:DSA is deprecated"
+  script:
+    # ansible-lint resets Python's warning filters and prints ansible-core's
+    # DSA import warning anyway; that line alone is dropped.
+    - set -o pipefail
+    - ansible-lint -c ansible/.ansible-lint 2>&1 | { grep -v "CryptographyDeprecationWarning DSA is deprecated" || true; }
+
+# Prove the playbooks parse, the inventory script fails cleanly without
+# state credentials, and every role's argument_specs render. Runs in $CI_IMAGE.
+test:playbooks:
+  stage: test
+  image: $CI_IMAGE
+  timeout: 15m
+  # Also its own CI inputs: a change to this job, its ansible config or its
+  # syntax-check inventory reruns it.
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &test-playbooks-changes
+        - ansible/**/*
+        - .ci/ansible-ci.cfg
+        - .ci/ansible-syntax-inventory.ini
+        - .gitlab/ci/ansible.gitlab-ci.yml
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *test-playbooks-changes
+  script:
+    # A minimal CI ansible.cfg, loaded explicitly so ansible doesn't warn about
+    # the in-tree config under GitLab's world-writable build dir (and so it
+    # skips the dev cfg's relative paths + vault file that don't apply here).
+    - export ANSIBLE_CONFIG="$CI_PROJECT_DIR/.ci/ansible-ci.cfg"
+    - cd ansible
+    # Every playbook parses (the same set as make -C ansible syntax-check). The
+    # static inventory defines every group and host the playbooks target, so
+    # the check runs without inventory warnings.
+    - ansible-playbook -i ../.ci/ansible-syntax-inventory.ini playbooks/site.yml playbooks/hosts/*.yml playbooks/komodo/*.yml --syntax-check
+    - ansible-playbook -i inventory/talos/hosts.yml playbooks/talos/*.yml --syntax-check
+    # Inventory script self-check. This job has no state credentials, so
+    # --doctor can only report that and exit non-zero; what this asserts is
+    # that it fails CLEANLY rather than tracebacks. A stack trace here is a
+    # real defect. drift:tofu runs the real check.
+    - |
+      out=$(python3 inventory/terraform_state_inventory.py --doctor 2>&1) || true
+      if echo "$out" | grep -q "^Traceback"; then
+        echo "$out"
+        echo "ERROR: inventory --doctor crashed instead of reporting" >&2
+        exit 1
+      fi
+      echo "inventory --doctor reported cleanly (no state credentials here, as expected)"
+    # Every role's argument_specs render (proves they parse and are
+    # well-formed), for every directory under roles/ so a new role needs no
+    # list edit. ansible-core 2.21 warns that its own bundled _protomatter
+    # collection has no MANIFEST.json (ansible/ansible#85711); that line alone
+    # is dropped.
+    - for d in roles/*/; do r=$(basename "$d");
+        ansible-doc -t role -r roles "$r" >/dev/null 2>/tmp/ansible-doc-err.txt || { cat /tmp/ansible-doc-err.txt; exit 1; };
+        grep -v "_protomatter" /tmp/ansible-doc-err.txt >&2 || true;
+      done
+
+# Molecule role tests (converge + idempotence + verify) for the common_* roles.
+# Runs in $CI_IMAGE (ships molecule + the Docker driver) and drives containers
+# over the runner's host Docker socket. Gated to roles, scenarios and the job's
+# own CI inputs: it's slower than the other jobs and unaffected by
+# playbook/inventory edits.
+# One job per scenario; how many run at once is the runner's `concurrent`
+# (services/gitlab-runner/README.md). Each scenario names its own container, so
+# parallel jobs do not collide. The list matches MOLECULE_SCENARIOS in
+# ansible/Makefile. See ansible/molecule/README.md.
+test:molecule:
+  stage: test
+  image: $CI_IMAGE
+  timeout: 15m
+  parallel:
+    matrix:
+      - SCENARIO: [common_system, common_users, common_ssh, common_authorized_keys, os_patch, security_updates]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &molecule-changes
+        - ansible/roles/**/*
+        - ansible/molecule/**/*
+        - .ci/ansible-ci.cfg
+        - .gitlab/ci/ansible.gitlab-ci.yml
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *molecule-changes
+  script:
+    # Minimal CI ansible.cfg loaded explicitly (no world-writable warning, no
+    # dev cfg relative-path/vault baggage); molecule inherits it.
+    - export ANSIBLE_CONFIG="$CI_PROJECT_DIR/.ci/ansible-ci.cfg"
+    - cd ansible
+    - molecule test -s "$SCENARIO"

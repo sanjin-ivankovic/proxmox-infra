@@ -1,0 +1,152 @@
+# The self-built images: build, scan and push, and the weekly rescan. The
+# cosign-sign includes that follow a build are in .gitlab-ci.yml.
+#
+# Included by .gitlab-ci.yml. YAML anchors do not cross files.
+
+# -----------------------------------------------------------------------------
+# Custom app-image builds. One job per image ("build:<img>", targeted by the
+# cosign-sign includes via needs_job), each gated on its own
+# docker/<img>/ subtree so a change to one image builds, scans and signs
+# exactly that image — a matrix job can't do this because rules:changes
+# is evaluated once for all instances, and rebuilding unchanged images would
+# push digests the per-image sign jobs never re-sign. The semver extract awk is
+# the one bit GitLab can't do natively (per-Dockerfile parsing). Main pushes
+# build, scan and push; merge requests build and scan only.
+#
+# trivy scans the image in the host daemon BEFORE any push: a CRITICAL finding
+# (outside .config/.trivyignore) fails the job with nothing in Harbor, so
+# Renovate never offers the tag and Komodo never pulls it.
+# -----------------------------------------------------------------------------
+.build-image:
+  stage: image
+  # docker CLI + buildx + trivy: build, scan and push in one job.
+  image: $CI_IMAGE
+  interruptible: false
+  timeout: 20m
+  # Two builds of one image never overlap: both push the version tag and
+  # :latest.
+  resource_group: image-$IMAGE
+  variables:
+    # Registry login lives in the job container's /tmp, which goes with the
+    # container, not in the build directory the runner keeps between jobs.
+    DOCKER_CONFIG: /tmp/docker-config
+    TRIVY_CACHE_DIR: .trivycache
+  # No GitLab cache for the trivy vuln DB: it is usually stale by the next
+  # image build and gets re-downloaded (~8 s), while restoring and archiving
+  # the 134 MB DB costs ~23 s.
+  before_script:
+    - mkdir -p "$DOCKER_CONFIG"
+    - echo "$HARBOR_PASSWORD" | docker login "$HARBOR_HOST" -u "$HARBOR_USERNAME" --password-stdin
+  script:
+    - |
+      set -e
+      extract_arg() {
+        awk -v arg="$2" '
+          $1 == "ARG" && index($2, arg"=") == 1 {
+            v = substr($2, length(arg) + 2)
+            gsub(/^["'"'"']|["'"'"']$/, "", v)
+            print v; exit
+          }' "$1"
+      }
+      case "$IMAGE" in
+        pihole)
+          VERSION=$(awk -F'[: @]' '/^FROM[[:space:]]+pihole\/pihole:/{print $3; exit}' "docker/${IMAGE}/Dockerfile") ;;
+        unbound)
+          VERSION=$(extract_arg "docker/${IMAGE}/Dockerfile" UNBOUND_VERSION) ;;
+        dnscrypt-proxy)
+          VERSION=$(extract_arg "docker/${IMAGE}/Dockerfile" DNSCRYPT_PROXY_VERSION) ;;
+      esac
+      if [ -z "$VERSION" ]; then echo "ERROR: no version extracted for $IMAGE" >&2; exit 1; fi
+      echo "=== build $IMAGE:$VERSION ==="
+      BASE="${IMAGE_REPO}/${IMAGE}"
+      # On a merge request: build and scan under a throwaway local tag, push
+      # nothing. The runner's daemon is shared, so the MR never tags latest or
+      # the version, which a main build owns.
+      if [ "$CI_PIPELINE_SOURCE" = "merge_request_event" ]; then
+        TEST_TAG="${BASE}:mr-${CI_PIPELINE_ID}"
+        docker build "docker/${IMAGE}" -f "docker/${IMAGE}/Dockerfile" \
+          -t "$TEST_TAG"
+        trivy image --image-src docker --severity CRITICAL --exit-code 1 \
+          --ignorefile .config/.trivyignore --cache-dir "$TRIVY_CACHE_DIR" \
+          "$TEST_TAG"
+        docker rmi -f "$TEST_TAG" >/dev/null
+        echo "MR build of $IMAGE:$VERSION passed; nothing pushed"
+        exit 0
+      fi
+      docker build "docker/${IMAGE}" -f "docker/${IMAGE}/Dockerfile" \
+        --label "org.opencontainers.image.version=${VERSION}" \
+        --label "org.opencontainers.image.revision=${CI_COMMIT_SHA}" \
+        --label "org.opencontainers.image.source=$CI_PROJECT_URL" \
+        -t "${BASE}:latest" -t "${BASE}:${CI_COMMIT_SHA}" -t "${BASE}:${VERSION}"
+      echo "=== trivy ${IMAGE}:${VERSION} (local, before push) ==="
+      trivy image --image-src docker --severity CRITICAL --exit-code 1 \
+        --ignorefile .config/.trivyignore --cache-dir "$TRIVY_CACHE_DIR" \
+        "${BASE}:${CI_COMMIT_SHA}"
+      docker push "${BASE}:${CI_COMMIT_SHA}"
+      docker push "${BASE}:${VERSION}"
+      docker push "${BASE}:latest"
+      # The digest comes from the registry by the commit tag only this build
+      # pushed. The daemon's RepoDigests list keeps every digest the name ever
+      # had, so its first entry can be an older build.
+      DIGEST=$(docker buildx imagetools inspect "${BASE}:${CI_COMMIT_SHA}" --format '{{.Manifest.Digest}}')
+      echo "${BASE}@${DIGEST}" > "image-ref-${IMAGE}.txt"
+      echo "built $(cat "image-ref-${IMAGE}.txt")"
+  artifacts:
+    # Per-image ref file so the jobs' artifacts don't collide.
+    paths:
+      - image-ref-$IMAGE.txt
+    expire_in: 1 hour
+
+build:pihole:
+  extends: .build-image
+  variables:
+    IMAGE: pihole
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: [docker/pihole/**/*]
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: [docker/pihole/**/*]
+
+build:unbound:
+  extends: .build-image
+  variables:
+    IMAGE: unbound
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: ["docker/unbound/{Dockerfile,.dockerignore}", docker/unbound/data/**/*]
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: ["docker/unbound/{Dockerfile,.dockerignore}", docker/unbound/data/**/*]
+
+build:dnscrypt-proxy:
+  extends: .build-image
+  variables:
+    IMAGE: dnscrypt-proxy
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: [docker/dnscrypt-proxy/**/*]
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: [docker/dnscrypt-proxy/**/*]
+
+# Weekly (schedule "Image rescan"): scan the self-built images the compose
+# files deploy for CVEs published after their build. Only findings
+# with a fix fail the job, and notify:pipeline alerts. Fix: raise the base
+# image pin in docker/<image>/Dockerfile; an unchanged Dockerfile is not
+# rebuilt. Trivy reads the package databases, so it does not see Unbound and
+# its OpenSSL, which are compiled from source; Renovate tracks those.
+scan:deployed-images:
+  stage: scan
+  image: $CI_COMPONENTS_IMAGE
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "Image rescan"'
+  script:
+    - |
+      set -euo pipefail
+      IMAGES="$(scripts/verify_signatures.sh --list)"
+      FAILED=0
+      for IMAGE in $IMAGES; do
+        echo "=== $IMAGE ==="
+        trivy image --image-src remote --severity CRITICAL --ignore-unfixed --exit-code 1 \
+          --ignorefile .config/.trivyignore --cache-dir .trivycache "$IMAGE" || FAILED=1
+      done
+      exit "$FAILED"

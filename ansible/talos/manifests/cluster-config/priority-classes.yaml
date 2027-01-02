@@ -1,0 +1,29 @@
+---
+# Bootstrap seed, applied by playbooks/talos/04-configure-workload-tiers.yml.
+# ArgoCD owns the live objects (argo-apps apps/infra/priority-classes): keep
+# the content equal to that copy.
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: critical-infrastructure
+value: 1000000000
+globalDefault: false
+description: "Critical infrastructure components (Traefik, ArgoCD, cert-manager, MetalLB, etc.)"
+
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: high-priority-stateful
+value: 100000000
+globalDefault: false
+description: "Stateful workloads requiring persistent storage (databases, caches, monitoring)"
+
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: normal-priority
+value: 0
+globalDefault: true
+description: "Normal application workloads (stateless applications)"

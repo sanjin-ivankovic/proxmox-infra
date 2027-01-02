@@ -1,0 +1,31 @@
+---
+# ============================================================================
+# Talos Cluster Role - Wait for Longhorn
+# ============================================================================
+# Waits up to an hour until every attached Longhorn volume is healthy. The gate
+# between two nodes of a rolling upgrade or reboot. Detached volumes report
+# robustness "unknown" and are ignored.
+#
+# Usage:
+#   - ansible.builtin.import_role:
+#       name: talos_cluster
+#       tasks_from: wait_longhorn_healthy
+# ============================================================================
+
+- name: Wait for all attached Longhorn volumes to be healthy
+  ansible.builtin.command:
+    cmd: >
+      kubectl --kubeconfig {{ talos_kubeconfig_file }}
+      -n longhorn-system get volumes.longhorn.io
+      -o 'jsonpath={range .items[*]}{.metadata.name}{" "}{.status.state}{" "}{.status.robustness}{"\n"}{end}'
+  register: talos_cluster_longhorn_volumes
+  changed_when: false
+  until: >-
+    talos_cluster_longhorn_volumes.rc == 0 and
+    (talos_cluster_longhorn_volumes.stdout_lines
+      | select('search', ' attached ')
+      | reject('search', ' healthy$')
+      | list | length) == 0
+  retries: 240
+  delay: 15
+  delegate_to: localhost

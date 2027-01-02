@@ -1,0 +1,73 @@
+---
+# ============================================================================
+# Verify Talos Cluster Health
+# ============================================================================
+# Checks Talos health across all nodes, the Kubernetes nodes and the system
+# pods. Fails if any of them cannot be confirmed.
+#
+# Prerequisites:
+#   - talosctl installed
+#   - Cluster bootstrapped
+#
+# Usage:
+#   make -C ansible/talos verify
+# ============================================================================
+
+- name: Verify Talos cluster
+  hosts: localhost
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+
+  tasks:
+    - name: Check Talos cluster health
+      ansible.builtin.include_role:
+        name: talos_cluster
+        tasks_from: health_check
+      vars:
+        talos_cluster_health_fail: false
+
+    - name: Get cluster nodes
+      ansible.builtin.command:
+        cmd: kubectl --kubeconfig {{ talos_kubeconfig_file }} get nodes -o wide
+      environment:
+        KUBECONFIG: "{{ talos_kubeconfig_file }}"
+      register: nodes
+      changed_when: false
+      failed_when: false
+
+    - name: Get system pods
+      ansible.builtin.command:
+        cmd: kubectl --kubeconfig {{ talos_kubeconfig_file }} get pods -n kube-system
+      environment:
+        KUBECONFIG: "{{ talos_kubeconfig_file }}"
+      register: pods
+      changed_when: false
+      failed_when: false
+
+    - name: Display verification results
+      ansible.builtin.debug:
+        msg: "{{ report.splitlines() }}"
+      vars:
+        report: |
+          Talos health: {{ 'healthy' if talos_cluster_health_result.rc == 0 else 'UNHEALTHY' }}
+          {{ talos_cluster_health_result.stderr }}
+
+          Kubernetes nodes:
+          {{ nodes.stdout if nodes.rc == 0 else 'FAILED: ' ~ nodes.stderr }}
+
+          System pods:
+          {{ pods.stdout if pods.rc == 0 else 'FAILED: ' ~ pods.stderr }}
+
+    # Every check runs and is printed first, so one failure does not hide the
+    # state of the others.
+    - name: Fail if any check failed
+      ansible.builtin.assert:
+        that: failed_checks | length == 0
+        fail_msg: "Failed checks: {{ failed_checks | join(', ') }}"
+        success_msg: "All checks passed"
+      vars:
+        failed_checks: >-
+          {{ ([{'name': 'Talos health', 'rc': talos_cluster_health_result.rc},
+              {'name': 'Kubernetes nodes', 'rc': nodes.rc},
+              {'name': 'system pods', 'rc': pods.rc}])
+             | rejectattr('rc', 'equalto', 0) | map(attribute='name') | list }}

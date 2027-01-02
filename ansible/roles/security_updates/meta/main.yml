@@ -1,0 +1,23 @@
+---
+# ansible/roles/security_updates/meta/main.yml
+
+galaxy_info:
+  role_name: security_updates
+  author: Maintainer Name
+  description: Daily Debian security updates without a reboot, and their state as metrics
+  license: MIT
+  min_ansible_version: '2.15'
+  platforms:
+    - name: Debian
+      versions:
+        - 'bookworm'
+        - 'trixie'
+  galaxy_tags:
+    - patching
+    - apt
+    - security
+    - debian
+
+dependencies: []
+
+allow_duplicates: false

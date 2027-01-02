@@ -1,0 +1,10 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Refresh the security update state every 30 minutes
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target

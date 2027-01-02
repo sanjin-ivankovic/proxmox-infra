@@ -1,0 +1,24 @@
+---
+
+# dnscrypt-proxy (Anonymized DNSCrypt) as the Pi-hole upstream, in place of
+# unbound: Pi-hole -> dnscrypt-proxy -> Cryptostorm anon-cs-* relays -> no-log
+# resolvers. The relays keep the client IP address from the resolvers.
+#
+# The image and its config are in docker/dnscrypt-proxy/. To switch:
+#   1. In services/pihole/docker-compose.yml, replace the unbound service with
+#      the block below. The tag is DNSCRYPT_PROXY_VERSION in the Dockerfile.
+#   2. Point the pihole service depends_on at it.
+#   3. Set FTLCONF_dns_upstreams to "127.0.0.1#5354".
+#   4. In komodo/stacks.toml, drop the unbound config_files of both Pi-hole
+#      stacks.
+#   5. In .gitlab-ci.yml, add a cosign-sign include for the image: the deploy
+#      jobs refuse an unsigned one.
+
+# services:
+  # dnscrypt-proxy:
+  #   image: ${REGISTRY_IMAGE}/dnscrypt-proxy:<version>
+  #   container_name: dnscrypt-proxy-${NODE:?NODE is required}
+  #   network_mode: host
+  #   environment:
+  #     TZ: ${TZ}
+  #   restart: unless-stopped

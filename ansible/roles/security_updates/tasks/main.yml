@@ -1,0 +1,70 @@
+---
+# ansible/roles/security_updates/tasks/main.yml
+
+# Before the package: its own defaults also install every stable update, and
+# apt-daily-upgrade.timer may fire as soon as it is installed.
+- name: Security updates | Configure unattended-upgrades
+  tags: [security_updates, config]
+  ansible.builtin.template:
+    src: 52security-updates.j2
+    dest: /etc/apt/apt.conf.d/52security-updates
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Security updates | Install unattended-upgrades
+  tags: [security_updates, install]
+  ansible.builtin.apt:
+    name: unattended-upgrades
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+    install_recommends: false
+    lock_timeout: 300
+
+- name: Security updates | Enable the apt timers
+  tags: [security_updates, config]
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - apt-daily.timer
+    - apt-daily-upgrade.timer
+
+- name: Security updates | Publish the state
+  tags: [security_updates, metrics]
+  block:
+    # monitoring_agent owns this directory; without owner and group here an
+    # existing one keeps the group that role sets.
+    - name: Create the textfile collector directory
+      ansible.builtin.file:
+        path: "{{ security_updates_textfile_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Install the state script
+      ansible.builtin.template:
+        src: security-updates-state.sh.j2
+        dest: /usr/local/bin/security-updates-state
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Install the state service and timer
+      ansible.builtin.template:
+        src: "security-updates-state.{{ item }}.j2"
+        dest: "/etc/systemd/system/security-updates-state.{{ item }}"
+        owner: root
+        group: root
+        mode: '0644'
+      loop: [service, timer]
+      register: security_updates_units
+
+    - name: Enable the state timer
+      ansible.builtin.systemd_service:
+        name: security-updates-state.timer
+        enabled: true
+        state: started
+        daemon_reload: "{{ security_updates_units is changed }}"
+      when: not (ansible_check_mode and security_updates_units is changed)

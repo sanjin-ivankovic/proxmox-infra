@@ -1,0 +1,90 @@
+# Python lint and tests, and the checks that hosts, IPs and Komodo resources
+# agree with each other.
+#
+# Included by .gitlab-ci.yml. YAML anchors do not cross files.
+
+# Ruff's default rules, on its own image so the version is one Renovate pin.
+# pre-commit runs the same check.
+lint:python:
+  stage: lint
+  image: ghcr.io/astral-sh/ruff:0.17.8-alpine@sha256:028b3cbe224e189fa87224f41538cb7ed3d1e320982a4fabcfac2c2ec5d50a2b
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &python-changes
+        - scripts/**/*.py
+        - ansible/scripts/*.py
+        - ansible/inventory/*.py
+        - terraform/scripts/*.py
+        - .gitlab/ci/checks.gitlab-ci.yml
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *python-changes
+  script:
+    - ruff check --no-cache scripts ansible/scripts ansible/inventory terraform/scripts
+
+# Pure functions of the Python scripts (scripts/tests).
+test:scripts:
+  stage: test
+  image: $CI_IMAGE
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *python-changes
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *python-changes
+  script:
+    - pytest -p no:cacheprovider scripts/tests
+
+# Hand-written host IPs (Komodo, Technitium, patch probes, Talos inventory,
+# node patches, snapshot script, Semaphore known_hosts, Pi-hole) must match the
+# Terraform instance tfvars, and every LXC must be listed in each of them.
+lint:host-ips:
+  stage: lint
+  image: $CI_IMAGE
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &host-ip-changes
+        - terraform/lxc/instances/*
+        - terraform/talos/instances/*
+        - komodo/servers.toml
+        - ansible/configs/technitium.yml
+        - ansible/inventory/group_vars/all/patching.yml
+        - ansible/inventory/talos/hosts.yml
+        - ansible/talos/patches/controlplane.yaml
+        - ansible/talos/patches/nodes/*
+        - ansible/inventory/talos/group_vars/all/vars.yml
+        - scripts/talos-derived-snapshot.sh
+        - services/semaphore/known_hosts
+        - services/pihole/docker-compose.yml
+        - ansible/inventory/hosts.snapshot.json
+        - ansible/playbooks/hosts/security-updates.yml
+        - scripts/check_ips.py
+        - scripts/check_hosts.py
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *host-ip-changes
+  script:
+    - python3 scripts/check_ips.py
+    - python3 scripts/check_hosts.py
+
+# Komodo resources and the compose files they deploy: TOML structure, server
+# and repo references, `docker compose config` with each stack's env, and the
+# policy findings (match tag, mounted files in config_files).
+lint:komodo:
+  stage: lint
+  image: $CI_IMAGE
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &komodo-changes
+        - komodo/**/*
+        - services/**/*
+        - docker/**/*
+        - ansible/inventory/host_vars/*
+        - ansible/inventory/group_vars/*.yml
+        - ansible/inventory/hosts.snapshot.json
+        - scripts/komodo_lint.py
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *komodo-changes
+  script:
+    - python3 scripts/komodo_lint.py --strict --require-docker

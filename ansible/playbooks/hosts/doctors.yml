@@ -1,0 +1,81 @@
+---
+# Doctors — compare live Semaphore, Technitium and Pi-hole configuration with
+# the repo. Read-only: a difference fails the run, and Semaphore's failure
+# alert reaches ntfy topic alerts. Nothing is converged; apply with the
+# matching make target (semaphore-bootstrap, technitium-bootstrap) or a stack
+# deploy (Pi-hole).
+#
+# Nightly from Semaphore ("Homelab: Doctors"). The PBS and PVE doctors are not
+# here: Semaphore has no route to PBS, and its Vault role does not read the
+# Proxmox token. On the laptop: make -C ansible <system>-doctor.
+
+- name: Doctors
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    doctors_scripts: "{{ playbook_dir }}/../../scripts"
+
+  tasks:
+    - name: Load the Vault lookups
+      ansible.builtin.include_vars: "{{ playbook_dir }}/../../inventory/group_vars/all/secrets.yml"
+
+    # All doctors run before the play fails, so one run reports every
+    # difference.
+    - name: Run the Semaphore doctor
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ doctors_scripts }}/semaphore_bootstrap.py", --doctor]
+      environment:
+        SEMAPHORE_URL: http://10.140.0.15:3000
+        SEMAPHORE_API_TOKEN: "{{ kv_semaphore.api_token }}"
+      register: doctors_semaphore
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Run the Technitium doctor
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ doctors_scripts }}/technitium_bootstrap.py", --doctor]
+      environment:
+        TECHNITIUM_API_VIA: traefik
+        TECHNITIUM_API_TOKEN: "{{ kv_technitium.api_token }}"
+      register: doctors_technitium
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Run the Pi-hole doctor
+      ansible.builtin.command:
+        argv: ["{{ ansible_playbook_python }}", "{{ doctors_scripts }}/pihole_doctor.py"]
+      environment:
+        PIHOLE_API_VIA: traefik
+        PIHOLE_CREDENTIALS: |
+          {% for node, password in kv_pihole.app_passwords.items() %}{{ node }} {{ password }}
+          {% endfor %}
+      register: doctors_pihole
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Report
+      ansible.builtin.debug:
+        msg: "{{ item.result.stdout_lines + item.result.stderr_lines }}"
+      loop: "{{ doctors_results }}"
+      loop_control:
+        label: "{{ item.name }}: {{ 'clean' if item.result.rc == 0 else 'differs or failed' }}"
+      vars: &results
+        doctors_results:
+          - {name: semaphore, result: "{{ doctors_semaphore }}"}
+          - {name: technitium, result: "{{ doctors_technitium }}"}
+          - {name: pihole, result: "{{ doctors_pihole }}"}
+
+    - name: Fail when a doctor found a difference
+      ansible.builtin.assert:
+        that: doctors_failed | length == 0
+        fail_msg: "Not matching the repo, or not reachable: {{ doctors_failed | join(', ') }}"
+        quiet: true
+      vars:
+        <<: *results
+        doctors_failed: "{{ doctors_results | rejectattr('result.rc', 'equalto', 0) | map(attribute='name') | list }}"

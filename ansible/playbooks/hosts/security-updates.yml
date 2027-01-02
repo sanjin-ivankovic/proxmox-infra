@@ -1,0 +1,12 @@
+---
+# Security updates — daily Debian security updates on the hosts that patch.yml
+# leaves out. A play's `hosts:` resolves before group_vars load, so the names
+# repeat os_patch_excluded_hosts (group_vars/all/patching.yml).
+
+- name: Security updates
+  hosts: "{{ target | default('semaphore:vault') }}"
+  become: true
+  gather_facts: true
+
+  roles:
+    - role: security_updates

@@ -1,0 +1,87 @@
+# OpenTofu: format, validate, the nightly drift check, plan and apply.
+#
+# Included by .gitlab-ci.yml. YAML anchors do not cross files.
+
+lint:tofu:
+  stage: lint
+  image: $CI_IMAGE
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: &tf-changes
+        - terraform/**/*
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *tf-changes
+  script:
+    - tofu fmt -check -recursive terraform/
+
+# Backend-less validate of every unit.
+validate:tofu:
+  stage: lint
+  image: $CI_IMAGE
+  timeout: 15m
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: *tf-changes
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: *tf-changes
+  # No provider plugin cache: an init downloads each locked provider from the
+  # registry in about 0.5 s.
+  script:
+    - |
+      set -e
+      for dir in terraform/lxc terraform/talos terraform/unifi terraform/backup terraform/vault; do
+        echo "=== validate $dir ==="
+        tofu -chdir="$dir" init -backend=false -input=false -lockfile=readonly
+        tofu -chdir="$dir" validate
+      done
+
+# OpenTofu from CI (scripts/tofu_ci.py has the details). One
+# resource_group, so a drift check, a plan and an apply never overlap.
+.tofu-ci:
+  image: $CI_IMAGE
+  interruptible: false
+  timeout: 30m
+  resource_group: terraform
+  id_tokens:
+    VAULT_ID_TOKEN:
+      aud: https://vault.example.com
+  variables:
+    VAULT_ADDR: https://vault.example.com:8200
+
+# Nightly (schedule "Terraform drift"): read-only plans and the inventory
+# doctor; any change fails the job and notify:drift alerts.
+drift:tofu:
+  extends: .tofu-ci
+  stage: test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "Terraform drift"'
+  script:
+    - python3 scripts/tofu_ci.py drift
+
+# A main push that changes a unit plans it read-only for review. The manual
+# apply re-plans with write credentials and applies only if no plan deletes,
+# replaces or forgets a resource or adds a guest. deploy:stacks shares the
+# stage and has no needs, so neither job holds back the deploy.
+plan:tofu:
+  extends: .tofu-ci
+  stage: deploy
+  rules: &terraform-changes
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes:
+        - scripts/{tofu,tofu_ci}.py
+        - terraform/{lxc,talos,backup,unifi}/**/*.{tf,tfvars,tftpl}
+        - terraform/{lxc,talos,backup,unifi}/.terraform.lock.hcl
+  script:
+    - python3 scripts/tofu_ci.py plan
+
+apply:tofu:
+  extends: .tofu-ci
+  stage: deploy
+  needs: [plan:tofu]
+  rules: *terraform-changes
+  # Outside rules, so the job is optional: the pipeline is not blocked until
+  # someone applies.
+  when: manual
+  script:
+    - python3 scripts/tofu_ci.py apply

@@ -1,0 +1,132 @@
+---
+# Gatus on Unraid. It watches what Alertmanager cannot report about itself,
+# plus the services an outage takes down first.
+
+storage:
+  type: sqlite
+  path: /data/gatus.db
+
+# Prometheus scrapes /metrics and alerts through the main ntfy when Gatus or
+# the ntfy beside it is down (argo-apps apps/infra/kube-prometheus-stack).
+metrics: true
+
+ui:
+  title: Homelab from Unraid
+  header: Homelab from Unraid
+
+alerting:
+  ntfy:
+    url: http://ntfy
+    topic: outages
+    token: ${NTFY_TOKEN}
+    priority: 3
+    click: http://10.130.0.30:8085
+    # Ten checks, one a minute: a host reboot or a node drain stays quiet.
+    default-alert:
+      failure-threshold: 10
+      success-threshold: 2
+      send-on-resolved: true
+      minimum-reminder-interval: 6h
+    # With one of these down, no other alert arrives.
+    overrides:
+      - group: alerting
+        priority: 5
+
+x-defaults: &defaults
+  interval: 1m
+  alerts:
+    - type: ntfy
+
+endpoints:
+  - <<: *defaults
+    name: Proxmox host
+    group: alerting
+    url: https://10.105.0.4:8006
+    client:
+      insecure: true # by address, so the certificate's name does not match
+    conditions:
+      - "[STATUS] == 200"
+
+  # Prometheus fires Watchdog all the time; Alertmanager drops it a few
+  # minutes after Prometheus stops.
+  - <<: *defaults
+    name: Alertmanager
+    group: alerting
+    url: https://alertmanager.example.com/api/v2/alerts?filter=alertname%3D%22Watchdog%22
+    conditions:
+      - "[STATUS] == 200"
+      - "[BODY][0].labels.alertname == Watchdog"
+
+  - <<: *defaults
+    name: ntfy
+    group: alerting
+    url: https://ntfy.example.com/v1/health
+    conditions:
+      - "[STATUS] == 200"
+      - "[BODY].healthy == true"
+
+  # No alert of its own: it would go through the ntfy it reports on.
+  - name: ntfy-unraid
+    group: alerting
+    url: http://ntfy/v1/health
+    interval: 1m
+    conditions:
+      - "[STATUS] == 200"
+      - "[BODY].healthy == true"
+
+  - <<: *defaults
+    name: GitLab
+    group: services
+    url: https://source.example.com/users/sign_in
+    conditions:
+      - "[STATUS] == 200"
+
+  # By address, so a DNS failure does not look like a dead line. Port 80: the
+  # firewall blocks 443 to public resolvers. While the line is down, iOS push
+  # is too: the phone gets the message when it is back.
+  - <<: *defaults
+    name: Internet line
+    group: internet
+    url: tcp://1.1.1.1:80
+    conditions:
+      - "[CONNECTED] == true"
+
+  - <<: *defaults
+    name: pihole-1
+    group: dns
+    url: 10.110.0.12
+    dns: &internet-name
+      query-name: example.com
+      query-type: A
+    conditions: &answers
+      - "[DNS_RCODE] == NOERROR"
+
+  - <<: *defaults
+    name: pihole-2
+    group: dns
+    url: 10.110.0.13
+    dns: *internet-name
+    conditions: *answers
+
+  - <<: *defaults
+    name: pihole-3
+    group: dns
+    url: 10.130.0.30
+    dns: *internet-name
+    conditions: *answers
+
+  - <<: *defaults
+    name: technitium-1
+    group: dns
+    url: 10.110.0.10
+    dns: &internal-name
+      query-name: source.example.com
+      query-type: A
+    conditions: *answers
+
+  - <<: *defaults
+    name: technitium-2
+    group: dns
+    url: 10.110.0.11
+    dns: *internal-name
+    conditions: *answers

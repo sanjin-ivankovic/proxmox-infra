@@ -1,0 +1,28 @@
+#!/bin/sh
+# {{ ansible_managed }}
+# Publishes the security update state for node_exporter's textfile collector.
+# Writes to a temp file and renames it, so a scrape never reads half a file.
+set -eu
+
+out='{{ security_updates_textfile_dir }}/security_updates.prom'
+tmp="$out.$$"
+
+simulation=$(LC_ALL=C apt-get --simulate dist-upgrade)
+pending=$(printf '%s\n' "$simulation" | grep -c '^Inst .*Debian-Security:' || true)
+# apt touches this file only after a successful update of the package lists.
+refreshed=$(stat -c %Y /var/lib/apt/periodic/update-stamp 2>/dev/null || echo 0)
+if [ -e /run/reboot-required ]; then reboot=1; else reboot=0; fi
+
+{
+  echo '# HELP security_updates_pending Debian security updates not installed yet.'
+  echo '# TYPE security_updates_pending gauge'
+  echo "security_updates_pending $pending"
+  echo '# HELP security_updates_lists_refreshed_timestamp_seconds Last successful daily refresh of the package lists (0 when none).'
+  echo '# TYPE security_updates_lists_refreshed_timestamp_seconds gauge'
+  echo "security_updates_lists_refreshed_timestamp_seconds $refreshed"
+  echo '# HELP security_updates_reboot_required 1 when an installed update asks for a reboot.'
+  echo '# TYPE security_updates_reboot_required gauge'
+  echo "security_updates_reboot_required $reboot"
+} > "$tmp"
+chmod 0644 "$tmp"
+mv "$tmp" "$out"

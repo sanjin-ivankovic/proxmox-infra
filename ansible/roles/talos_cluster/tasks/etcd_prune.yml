@@ -1,0 +1,23 @@
+---
+# ============================================================================
+# Talos Cluster Role - Prune etcd snapshots
+# ============================================================================
+# Keeps the newest talos_cluster_snapshot_keep snapshots in
+# talos_cluster_prune_dir. Names start with a UTC timestamp, so name order is
+# age order; a file named any other way is left alone.
+# ============================================================================
+
+- name: Find the snapshots
+  ansible.builtin.find:
+    paths: "{{ talos_cluster_prune_dir }}"
+    patterns: etcd-[0-9]*.db.gz
+  register: talos_cluster_snapshots
+  delegate_to: localhost
+
+- name: Remove all but the newest snapshots
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop: >-
+    {{ (talos_cluster_snapshots.files | map(attribute='path') | sort)[: -(talos_cluster_snapshot_keep | int)] }}
+  delegate_to: localhost

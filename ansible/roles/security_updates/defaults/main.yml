@@ -1,0 +1,5 @@
+---
+# ansible/roles/security_updates/defaults/main.yml
+
+# node_exporter's textfile collector (monitoring_agent_textfile_dir).
+security_updates_textfile_dir: /var/lib/node_exporter/textfile

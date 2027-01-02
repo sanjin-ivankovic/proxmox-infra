@@ -1,0 +1,79 @@
+---
+# Gatus and its own ntfy on Unraid: the watch on the Proxmox host from outside.
+#
+# Deployment: Komodo stack gatus (komodo/stacks.toml, server unraid).
+# Alertmanager and the main ntfy run on the Proxmox host, so an outage of it
+# would be silent without these two. Neither may depend on that host: the
+# phone subscribes by address, and both resolve through pihole-3 first.
+# restart is always: Unraid runs docker stop on every container when it shuts
+# down, and unless-stopped would leave them down after the reboot.
+# Gatus UI: http://10.130.0.30:8085   ntfy: http://10.130.0.30:8086
+
+services:
+  gatus:
+    container_name: gatus
+    image: twinproduction/gatus:v5.38.0@sha256:085ed63da963728965d00a3c78aa6167e3bf135218485b893201758e079e8415
+    environment:
+      TZ: ${TZ}
+      NTFY_TOKEN: ${GATUS_NTFY_TOKEN:?GATUS_NTFY_TOKEN is required}
+    dns: ["10.130.0.30", "10.110.0.12"]
+    ports:
+      - "10.130.0.30:8085:8080"
+    volumes:
+      - ./config.yaml:/config/config.yaml:ro
+      - ${APPDATA_DIR}/gatus:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    # No healthcheck: the image holds only the gatus binary.
+    restart: always
+    depends_on:
+      ntfy:
+        condition: service_healthy
+    labels:
+      net.unraid.docker.icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/gatus.png
+      net.unraid.docker.webui: http://10.130.0.30:8085
+
+  ntfy:
+    container_name: ntfy
+    image: binwiederhier/ntfy:v2.40.0@sha256:d8d5029228fea8cbb61feb0b1e1cc83d4efbf883912adf2c89faeb76cc8ea757
+    command: ["serve"]
+    environment:
+      TZ: ${TZ}
+      # The phone subscribes to exactly this URL: iOS push addresses the topic
+      # by the hash of the base URL and topic name.
+      NTFY_BASE_URL: http://10.130.0.30:8086
+      # iOS push: ntfy.sh gets the message ID and that hash, never the text.
+      NTFY_UPSTREAM_BASE_URL: ${NTFY_UPSTREAM_BASE_URL-https://ntfy.sh}
+      NTFY_CACHE_FILE: /var/lib/ntfy/cache.db
+      # An outage can outlast the default 12 h.
+      NTFY_CACHE_DURATION: 72h
+      NTFY_AUTH_FILE: /var/lib/ntfy/user.db
+      NTFY_AUTH_DEFAULT_ACCESS: deny-all
+      NTFY_ENABLE_LOGIN: "true"
+      # maintainer and gatus, each name:bcrypt-hash:user. Every user in
+      # NTFY_AUTH_ACCESS must be in here, or ntfy exits.
+      NTFY_AUTH_USERS: ${NTFY_AUTH_USERS:?NTFY_AUTH_USERS is required}
+      NTFY_AUTH_TOKENS: gatus:${GATUS_NTFY_TOKEN:?GATUS_NTFY_TOKEN is required}:gatus
+      NTFY_AUTH_ACCESS: maintainer:outages:ro,gatus:outages:wo
+    dns: ["10.130.0.30", "10.110.0.12"]
+    ports:
+      - "10.130.0.30:8086:80"
+    volumes:
+      - ${APPDATA_DIR}/ntfy:/var/lib/ntfy
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    restart: always
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1/v1/health | grep -q '\"healthy\":true'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    labels:
+      net.unraid.docker.icon: https://cdn.jsdelivr.net/gh/selfhst/icons/png/ntfy.png
+      net.unraid.docker.webui: http://10.130.0.30:8086

@@ -1,0 +1,5 @@
+# Installed into the ansible venv by the stock image's server-wrapper at start.
+# hvac: community.hashi_vault lookups. dnspython: the community.general.dig
+# probe in the patch playbook's DNS gate.
+hvac==2.4.0
+dnspython==2.9.2

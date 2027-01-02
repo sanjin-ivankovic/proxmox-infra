@@ -1,0 +1,100 @@
+# Komodo deploys and the Renovate pass that follows a new image.
+#
+# Included by .gitlab-ci.yml. YAML anchors do not cross files.
+
+# -----------------------------------------------------------------------------
+# Deploy: start Komodo's GitOps Apply procedure (sync komodo/*.toml, then
+# deploy changed stacks in two waves) once every earlier stage of a main push
+# passed, and fail if any of its deploys failed. It runs on every main push:
+# GitOps Apply only redeploys stacks whose files changed. Same Vault secrets
+# and trigger script as deploy:images below. Both first verify the signature
+# of every self-built image the compose files deploy
+# (scripts/verify_signatures.sh), on ci-base, which carries cosign.pub.
+# -----------------------------------------------------------------------------
+deploy:stacks:
+  stage: deploy
+  image: $CI_COMPONENTS_IMAGE
+  interruptible: false
+  timeout: 30m
+  # One deploy at a time, shared with deploy:images: both procedures deploy the
+  # Pi-hole stacks, and in parallel they could restart both nodes at once.
+  resource_group: komodo-gitops-apply
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+  id_tokens:
+    VAULT_ID_TOKEN:
+      aud: https://vault.example.com
+  variables:
+    VAULT_ADDR: https://vault.example.com:8200
+  script:
+    - |
+      VAULT_TOKEN="$(printf '%s' "$VAULT_ID_TOKEN" | vault write -field=token auth/jwt/login role=ci-komodo jwt=-)"
+      export VAULT_TOKEN
+      KOMODO_WEBHOOK_SECRET="$(vault kv get -mount=kv -field=webhook_secret ci/komodo)"
+      KOMODO_API_KEY="$(vault kv get -mount=kv -field=api_key ci/komodo)"
+      KOMODO_API_SECRET="$(vault kv get -mount=kv -field=api_secret ci/komodo)"
+      export KOMODO_WEBHOOK_SECRET KOMODO_API_KEY KOMODO_API_SECRET
+    - scripts/verify_signatures.sh
+    - python3 scripts/komodo_trigger.py "GitOps Apply"
+
+# A rebuilt image re-pushes its existing tag, which no compose change follows,
+# so CI asks Komodo to redeploy the consumers ("Redeploy Images" procedure,
+# komodo/procedures.toml). Vault kv/ci/komodo holds the webhook secret and the
+# API key of a read-only Komodo user, which the script uses to wait for the
+# result (role ci-komodo, protected branches only).
+deploy:images:
+  stage: deploy
+  image: $CI_COMPONENTS_IMAGE
+  interruptible: false
+  timeout: 30m
+  resource_group: komodo-gitops-apply
+  # Waits for the signature, not only the push: Komodo pulls the new tag at
+  # once, and a host must never run an image that has no signature yet.
+  needs:
+    - job: sign:pihole
+      optional: true
+    - job: sign:unbound
+      optional: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: [docker/pihole/**/*, "docker/unbound/{Dockerfile,.dockerignore}", docker/unbound/data/**/*]
+  id_tokens:
+    VAULT_ID_TOKEN:
+      aud: https://vault.example.com
+  variables:
+    VAULT_ADDR: https://vault.example.com:8200
+  script:
+    - |
+      VAULT_TOKEN="$(printf '%s' "$VAULT_ID_TOKEN" | vault write -field=token auth/jwt/login role=ci-komodo jwt=-)"
+      export VAULT_TOKEN
+      KOMODO_WEBHOOK_SECRET="$(vault kv get -mount=kv -field=webhook_secret ci/komodo)"
+      KOMODO_API_KEY="$(vault kv get -mount=kv -field=api_key ci/komodo)"
+      KOMODO_API_SECRET="$(vault kv get -mount=kv -field=api_secret ci/komodo)"
+      export KOMODO_WEBHOOK_SECRET KOMODO_API_KEY KOMODO_API_SECRET
+    - scripts/verify_signatures.sh
+    - python3 scripts/komodo_trigger.py "Redeploy Images"
+
+# A Dockerfile version bump pushes a NEW tag. The compose pin follows in its own
+# Renovate MR, offered only once the tag is in Harbor, so start a Renovate pass
+# over this repo now rather than at the next scheduled one. Waits for the
+# signature like deploy:images: that MR deploys the tag. yaml_variables:false
+# keeps this file's variables out of the downstream pipeline; homelab/renovate
+# restricts pipeline variables and would refuse them.
+run:renovate:
+  stage: deploy
+  interruptible: false
+  needs:
+    - job: sign:pihole
+      optional: true
+    - job: sign:unbound
+      optional: true
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      changes: [docker/pihole/Dockerfile, docker/unbound/Dockerfile]
+  trigger:
+    project: homelab/renovate
+    branch: main
+    inputs:
+      autodiscover_filter: example-org/proxmox-infra
+    forward:
+      yaml_variables: false

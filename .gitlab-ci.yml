@@ -1,0 +1,200 @@
+---
+# =============================================================================
+# GitLab CI/CD pipeline for proxmox-infra (Terraform + Ansible + custom images).
+#
+# Runs on the homelab gitlab-runner (Docker executor binding the host docker
+# socket — tags: [docker]).
+#
+# CI lints, tests and builds/signs images; deploy is Komodo's job. The last
+# stage, deploy:stacks, starts Komodo's GitOps Apply procedure only after
+# every earlier stage of a main push passed, so a red pipeline deploys nothing.
+# There is no GitLab push webhook to Komodo.
+#
+# Quality is NATIVE per-tool jobs (fail-fast, individually gated), NOT a
+# pre-commit blob. pre-commit stays a LOCAL dev hook only — never run in CI.
+#
+# Shared jobs come from homelab/ci-components CI/CD COMPONENTS (version-pinned below,
+# Renovate-tracked). Every component's `image` input defaults to
+# this repo's $CI_IMAGE (proxmox-infra/ci, a thin FROM ci-base layer carrying
+# OpenTofu + trivy + ansible), so includes only state non-default inputs. The
+# jobs only this repo needs are in .gitlab/ci/, one file per area.
+#
+# Harbor auth: GitLab Harbor integration (group homelab) injects $HARBOR_*.
+# Secrets from HashiCorp Vault, which the components read with an id_tokens
+# login (protected branches only): signing with the Transit key
+# hashivault://cosign, the GitHub mirror token from kv/ci/github. NTFY_URL and
+# NTFY_TOKEN stay group CI/CD variables so failure alerts never depend on Vault.
+# =============================================================================
+
+default:
+  tags:
+    - docker
+  # New pushes auto-cancel superseded pipelines (see workflow:auto_cancel);
+  # side-effecting jobs opt OUT below with interruptible: false.
+  interruptible: true
+
+variables:
+  CI_IMAGE: $HARBOR_HOST/example-org/proxmox-infra/ci:latest
+  # The shared ci-components base for the component jobs below. Unpinned on
+  # purpose: the runner pulls latest on every job, so a ci-base rebuild needs
+  # no MR here.
+  CI_COMPONENTS_IMAGE: $HARBOR_HOST/homelab/ci-components/ci:latest
+  IMAGE_REPO: $HARBOR_HOST/example-org/proxmox-infra
+  GIT_DEPTH: "50"
+
+stages:
+  - scan
+  - lint
+  - test
+  - image
+  - deploy
+  - mirror
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    # Never on main: image builds, signatures, plans and the redeploy run only for
+    # files changed in their own push, so the next pipeline would not make up for
+    # a canceled one.
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+      auto_cancel:
+        on_new_commit: none
+    - when: never
+  auto_cancel:
+    on_new_commit: interruptible
+
+# -----------------------------------------------------------------------------
+# Shared CI/CD components (homelab/ci-components, pinned below). Each reads this
+# repo's own .config/ rule files (falling back to the defaults baked into
+# ci-base at /opt/ci/config/) and runs on $CI_IMAGE by default.
+# -----------------------------------------------------------------------------
+include:
+  # This repo's own jobs, one file per area. The names end in .gitlab-ci.yml so
+  # that Renovate's gitlabci manager reads them.
+  - local: /.gitlab/ci/tofu.gitlab-ci.yml
+  - local: /.gitlab/ci/ansible.gitlab-ci.yml
+  - local: /.gitlab/ci/checks.gitlab-ci.yml
+  - local: /.gitlab/ci/images.gitlab-ci.yml
+  - local: /.gitlab/ci/deploy.gitlab-ci.yml
+
+  # Secret scan + per-tool lint (yaml/shell).
+  - component: $CI_SERVER_FQDN/homelab/ci-components/scan-secrets@8
+  - component: $CI_SERVER_FQDN/homelab/ci-components/lint-yaml@8
+  - component: $CI_SERVER_FQDN/homelab/ci-components/lint-shell@8
+
+  # Terraform misconfig/IaC scan (trivy config understands HCL natively).
+  - component: $CI_SERVER_FQDN/homelab/ci-components/trivy-config@8
+    inputs:
+      job_name: "scan:config"
+      target: terraform
+      rules:
+        - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+          changes: [terraform/**/*, .config/.trivyignore]
+        - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+          changes: [terraform/**/*, .config/.trivyignore]
+
+  # Build this repo's CI image when its Dockerfile changes (the /opt/ci
+  # publish tooling is provided by ci-base). It runs only CI jobs, so it is
+  # scanned but not signed.
+  - component: $CI_SERVER_FQDN/homelab/ci-components/ci-image@8
+    inputs:
+      image_name: example-org/proxmox-infra/ci
+      changes: [.ci/docker/Dockerfile, ansible/requirements.yml]
+      # Run before :latest moves, and on the MR by ci-image-test below.
+      smoke_command: &ci-image-smoke "tofu version && ansible-lint --version && molecule --version && ansible-galaxy collection list community.general"
+      # needs replaces stage order, and the job moves :latest: list every job
+      # of the scan, lint and test stages here. optional, because each runs
+      # only when its own files change.
+      needs:
+        - job: "scan:secrets"
+          optional: true
+        - job: "scan:config"
+          optional: true
+        - job: "lint:yaml"
+          optional: true
+        - job: "lint:shell"
+          optional: true
+        - job: "lint:tofu"
+          optional: true
+        - job: "validate:tofu"
+          optional: true
+        - job: "lint:ansible"
+          optional: true
+        - job: "lint:host-ips"
+          optional: true
+        - job: "lint:komodo"
+          optional: true
+        - job: "lint:python"
+          optional: true
+        - job: "test:scripts"
+          optional: true
+        - job: "test:playbooks"
+          optional: true
+        - job: "test:molecule"
+          optional: true
+  # The same Dockerfile, built on the MR without pushing and smoke-tested, so a
+  # Renovate tool bump fails before merge instead of in the image main pulls.
+  - component: $CI_SERVER_FQDN/homelab/ci-components/ci-image-test@8
+    inputs:
+      changes: [.ci/docker/Dockerfile, ansible/requirements.yml]
+      smoke_command: *ci-image-smoke
+  # CRITICAL CVEs in the CI image fail the pipeline, which raises the ntfy
+  # alert. The image is already pushed, so this alerts and does not gate.
+  # Stage mirror (last), with needs on the build: it starts right after the
+  # build and a finding never holds back a later stage.
+  - component: $CI_SERVER_FQDN/homelab/ci-components/trivy-image@8
+    inputs:
+      job_name: "scan:ci-image"
+      stage: mirror
+      needs_job: "build:ci-image"
+      exit_code: "1"
+      rules:
+        - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+          changes: [.ci/docker/Dockerfile, ansible/requirements.yml]
+
+  # --- cosign signatures for the images Komodo deploys, chained off the
+  # image's build job ("build:<img>", which scans before it pushes) via its
+  # own ref artifact. deploy:images waits for them.
+  - component: $CI_SERVER_FQDN/homelab/ci-components/cosign-sign@8
+    inputs:
+      job_name: "sign:pihole"
+      needs_job: "build:pihole"
+      ref_file: image-ref-pihole.txt
+      rules:
+        - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+          changes: [docker/pihole/**/*]
+  - component: $CI_SERVER_FQDN/homelab/ci-components/cosign-sign@8
+    inputs:
+      job_name: "sign:unbound"
+      needs_job: "build:unbound"
+      ref_file: image-ref-unbound.txt
+      rules:
+        - if: '$CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push"'
+          changes: ["docker/unbound/{Dockerfile,.dockerignore}", docker/unbound/data/**/*]
+
+  # Failure alert for main pipelines and schedules (ntfy topic ci). Runs on
+  # ci-base: the job needs python3 + requests, which this repo's CI image
+  # does not carry. The drift schedule alerts on topic alerts instead.
+  - component: $CI_SERVER_FQDN/homelab/ci-components/notify-ntfy@8
+    inputs:
+      image: $CI_COMPONENTS_IMAGE
+      rule_if: >-
+        ($CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION != "Terraform drift")
+        || ($CI_COMMIT_BRANCH == "main" && $CI_PIPELINE_SOURCE == "push")
+  - component: $CI_SERVER_FQDN/homelab/ci-components/notify-ntfy@8
+    inputs:
+      image: $CI_COMPONENTS_IMAGE
+      job_name: "notify:drift"
+      topic: alerts
+      title: "Terraform drift or drift-check failure: proxmox-infra"
+      message: "drift:tofu failed; the job log lists each unit's plan"
+      rule_if: '$CI_PIPELINE_SOURCE == "schedule" && $CI_PIPELINE_SCHEDULE_DESCRIPTION == "Terraform drift"'
+  # GitHub portfolio mirror (sanitize → verify → force-push; /opt/ci tooling).
+  - component: $CI_SERVER_FQDN/homelab/ci-components/mirror-github@8
+    inputs:
+      # The /opt/ci publish tooling AND the sanitize-base this repo extends
+      # live in ci-base; the thin image lags ci-base by a digest bump, so
+      # run the mirror on ci-base directly.
+      image: $CI_COMPONENTS_IMAGE
+      repo_name: proxmox-infra

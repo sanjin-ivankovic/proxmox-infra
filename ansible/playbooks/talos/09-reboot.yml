@@ -1,0 +1,189 @@
+---
+# ============================================================================
+# Rolling Reboot of Talos Cluster
+# ============================================================================
+# Reboots every Talos node via the API, one at a time, in inventory order
+# (control planes first). The same gates as 07-upgrade-talos.yml hold the run
+# between nodes: every attached Longhorn volume healthy and, on control
+# planes, every etcd member answering. Without them the next worker reboots
+# while replicas are still rebuilding, and a drain then stalls on the node
+# holding the last healthy copy.
+#
+# Usage:
+#   make -C ansible/talos reboot
+#
+# A changed VM size (memory, cores) waits in Proxmox until the VM is stopped
+# and started; a reboot does not apply it. For that, on the control planes only
+# (localhost runs the etcd snapshot):
+#   make -C ansible/talos reboot \
+#     ARGS='-e talos_power_cycle=true --limit localhost,controlplane'
+# ============================================================================
+
+- name: Snapshot etcd before rebooting
+  hosts: localhost
+  gather_facts: false
+  become: false
+
+  tasks:
+    - name: Snapshot etcd
+      ansible.builtin.import_role:
+        name: talos_cluster
+        tasks_from: etcd_snapshot
+      vars:
+        talos_cluster_snapshot_reason: pre-reboot
+
+- name: Rolling reboot Talos cluster
+  hosts: talos
+  gather_facts: false
+  become: false  # Talos uses API - no privilege escalation needed
+  connection: local
+  serial: 1 # Reboot one node at a time
+  # One failed node stops the run: the rest of the cluster stays as it is.
+  any_errors_fatal: true
+
+  vars:
+    talos_power_cycle: false
+
+  tasks:
+    # The stop and start go through Proxmox. Without a Vault login or a working
+    # API token that must fail here, before the node goes down.
+    - name: Check access to the Proxmox API
+      ansible.builtin.uri:
+        url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/current"
+        method: GET
+        headers:
+          Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+        validate_certs: false
+        status_code: [200]
+      delegate_to: localhost
+      when: talos_power_cycle | bool
+
+    - name: Wait for all attached Longhorn volumes to be healthy (before)
+      ansible.builtin.import_role:
+        name: talos_cluster
+        tasks_from: wait_longhorn_healthy
+
+    - name: Wait for all etcd members to report healthy (before)
+      ansible.builtin.import_role:
+        name: talos_cluster
+        tasks_from: wait_etcd_healthy
+      when: "'controlplane' in group_names"
+
+    - name: Cordon node before reboot
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }} cordon {{ inventory_hostname }}
+      environment:
+        KUBECONFIG: "{{ talos_kubeconfig_file }}"
+      changed_when: true
+      delegate_to: localhost
+
+    # A failed drain stops the run with the node cordoned and not rebooted:
+    # rebooting anyway would cut the pods that refused to leave. Longhorn's
+    # instance-manager disruption budgets make worker drains wait until the
+    # volumes have moved; that is expected.
+    - name: Drain node workloads
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }} drain {{ inventory_hostname }}
+          --ignore-daemonsets
+          --delete-emptydir-data
+          --timeout=420s
+          --force
+      environment:
+        KUBECONFIG: "{{ talos_kubeconfig_file }}"
+      changed_when: true
+      delegate_to: localhost
+
+    - name: Reboot node via Talos API
+      ansible.builtin.command:
+        cmd: >
+          talosctl reboot
+          --talosconfig {{ talos_config_file }}
+          --nodes {{ ansible_host }}
+          --endpoints {{ ansible_host }}
+          --wait=false
+      environment:
+        TALOSCONFIG: "{{ talos_config_file }}"
+      changed_when: true
+      delegate_to: localhost
+      when: not talos_power_cycle | bool
+
+    # --force skips Talos' own cordon and drain, done above.
+    - name: Stop and start the VM
+      when: talos_power_cycle | bool
+      delegate_to: localhost
+      block:
+        - name: Shut down node via Talos API
+          ansible.builtin.command:
+            cmd: >
+              talosctl shutdown
+              --talosconfig {{ talos_config_file }}
+              --nodes {{ ansible_host }}
+              --endpoints {{ ansible_host }}
+              --force
+              --wait=false
+          changed_when: true
+
+        - name: Wait until Proxmox reports the VM stopped
+          ansible.builtin.uri:
+            url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/current"
+            method: GET
+            headers:
+              Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+            validate_certs: false
+            status_code: [200]
+          register: vm_stopped
+          until: vm_stopped.json.data.status | default('') == 'stopped'
+          retries: 60
+          delay: 5
+
+        - name: Start the VM
+          ansible.builtin.uri:
+            url: "https://{{ proxmox_api_host }}:{{ proxmox_api_port }}/api2/json/nodes/{{ proxmox_node }}/qemu/{{ vmid }}/status/start"
+            method: POST
+            headers:
+              Authorization: "PVEAPIToken={{ kv_talos.proxmox_api_user }}!{{ kv_talos.proxmox_api_token_id }}={{ kv_talos.proxmox_api_token_secret }}"
+            validate_certs: false
+            status_code: [200]
+          changed_when: true
+
+    - name: Wait for the Talos API to come back
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 50000
+        delay: 20
+        timeout: 300
+      delegate_to: localhost
+
+    - name: Wait for the node to be Ready
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }}
+          wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=600s
+      changed_when: false
+      delegate_to: localhost
+
+    - name: Uncordon node after reboot
+      ansible.builtin.command:
+        cmd: >
+          kubectl --kubeconfig {{ talos_kubeconfig_file }} uncordon {{ inventory_hostname }}
+      environment:
+        KUBECONFIG: "{{ talos_kubeconfig_file }}"
+      changed_when: true
+      delegate_to: localhost
+
+    - name: Wait for all etcd members to report healthy (after)
+      ansible.builtin.import_role:
+        name: talos_cluster
+        tasks_from: wait_etcd_healthy
+      when: "'controlplane' in group_names"
+
+    - name: Wait for all attached Longhorn volumes to be healthy (after)
+      ansible.builtin.import_role:
+        name: talos_cluster
+        tasks_from: wait_longhorn_healthy
+
+    - name: Display reboot status
+      ansible.builtin.debug:
+        msg: "✓ {{ inventory_hostname }} rebooted, Ready, etcd and Longhorn healthy"

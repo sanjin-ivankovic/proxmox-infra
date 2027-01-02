@@ -1,0 +1,49 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  tasks:
+    - name: Read the effective apt configuration
+      ansible.builtin.command: apt-config dump Unattended-Upgrade
+      register: apt_config
+      changed_when: false
+
+    - name: Assert only the security archive is allowed and nothing reboots
+      vars:
+        origins: "{{ apt_config.stdout_lines | select('search', 'Origins-Pattern::') | list }}"
+      ansible.builtin.assert:
+        that:
+          - origins | length == 1
+          - "'label=Debian-Security' in origins[0]"
+          - "'Unattended-Upgrade::Automatic-Reboot \"false\";' in apt_config.stdout_lines"
+        fail_msg: "{{ apt_config.stdout }}"
+
+    - name: Dry-run unattended-upgrade
+      ansible.builtin.command: unattended-upgrade --dry-run --debug
+      register: dry_run
+      changed_when: false
+
+    - name: Ask for a reboot
+      ansible.builtin.file:
+        path: /run/reboot-required
+        state: touch
+        mode: '0644'
+
+    - name: Publish the state
+      ansible.builtin.systemd_service:
+        name: security-updates-state.service
+        state: started
+
+    - name: Read the metrics
+      ansible.builtin.slurp:
+        src: /var/lib/node_exporter/textfile/security_updates.prom
+      register: metrics
+
+    - name: Assert the metrics are complete
+      vars:
+        lines: "{{ (metrics.content | b64decode).splitlines() }}"
+      ansible.builtin.assert:
+        that:
+          - lines | select('match', '^security_updates_pending \d+$') | length == 1
+          - lines | select('match', '^security_updates_lists_refreshed_timestamp_seconds \d+$') | length == 1
+          - "'security_updates_reboot_required 1' in lines"

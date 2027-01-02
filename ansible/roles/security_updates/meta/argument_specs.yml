@@ -1,0 +1,18 @@
+---
+# Argument specification for the security_updates role.
+# Validated at the start of role execution; defaults here MUST match
+# defaults/main.yml.
+argument_specs:
+  main:
+    short_description: Daily Debian security updates for a host outside the patch waves
+    description:
+      - Configures unattended-upgrades for the Debian security archive only,
+        without a reboot, and publishes the result for node_exporter.
+    author:
+      - Maintainer Name
+    options:
+      security_updates_textfile_dir:
+        type: str
+        required: false
+        default: /var/lib/node_exporter/textfile
+        description: node_exporter textfile collector directory the state timer writes to.

@@ -1,0 +1,66 @@
+---
+# ============================================================================
+# Talos Cluster Role - Snapshot etcd before a change
+# ============================================================================
+# Saves a compressed snapshot from the first control plane into
+# talos_config_dir/backups with the admin talosconfig, then prunes. Runs on
+# the control machine.
+#
+# Usage:
+#   - ansible.builtin.import_role:
+#       name: talos_cluster
+#       tasks_from: etcd_snapshot
+#     vars:
+#       talos_cluster_snapshot_reason: pre-reboot
+# ============================================================================
+
+# set_fact pins the name; a templated var would be re-evaluated per task. The
+# timestamp comes first: etcd_prune takes name order for age order.
+- name: Name the snapshot
+  ansible.builtin.set_fact:
+    talos_cluster_snapshot_path: >-
+      {{ talos_config_dir }}/backups/etcd-{{ now(utc=true, fmt='%Y%m%dT%H%M%SZ') }}-{{ talos_cluster_snapshot_reason }}.db
+
+# A snapshot holds every cluster Secret in plaintext.
+- name: Create the backup directory
+  ansible.builtin.file:
+    path: "{{ talos_config_dir }}/backups"
+    state: directory
+    mode: "0700"
+  delegate_to: localhost
+
+- name: Save the etcd snapshot
+  ansible.builtin.command:
+    cmd: >
+      talosctl etcd snapshot {{ talos_cluster_snapshot_path | quote }}
+      --talosconfig {{ talos_config_file | quote }}
+      --nodes {{ hostvars[groups['controlplane'][0]].ansible_host }}
+      --endpoints {{ hostvars[groups['controlplane'][0]].ansible_host }}
+  register: talos_cluster_snapshot
+  changed_when: true
+  delegate_to: localhost
+
+- name: Check the snapshot holds keys
+  ansible.builtin.assert:
+    that:
+      - talos_cluster_snapshot.stdout is search('total keys [1-9]')
+    fail_msg: "{{ talos_cluster_snapshot.stdout | default('') }}"
+    quiet: true
+  when: not ansible_check_mode
+
+- name: Compress the snapshot
+  ansible.builtin.command: gzip -9 {{ talos_cluster_snapshot_path | quote }}
+  changed_when: true
+  delegate_to: localhost
+
+- name: Restrict the archive to its owner
+  ansible.builtin.file:
+    path: "{{ talos_cluster_snapshot_path }}.gz"
+    mode: "0600"
+  delegate_to: localhost
+  when: not ansible_check_mode
+
+- name: Prune old snapshots
+  ansible.builtin.include_tasks: etcd_prune.yml
+  vars:
+    talos_cluster_prune_dir: "{{ talos_config_dir }}/backups"

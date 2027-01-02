@@ -1,0 +1,8 @@
+---
+- name: Converge
+  hosts: all
+  become: true
+  tasks:
+    - name: Apply the security_updates role
+      ansible.builtin.include_role:
+        name: security_updates

@@ -1,0 +1,10 @@
+---
+# HashiCorp Vault host — TLS certificate and appdata for services/vault.
+
+- name: HashiCorp Vault host
+  hosts: "{{ target | default('vault') }}"
+  become: true
+  gather_facts: false
+
+  roles:
+    - role: hashicorp_vault

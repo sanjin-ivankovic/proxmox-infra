@@ -1,0 +1,75 @@
+---
+# ansible/roles/komodo_periphery/tasks/main.yml
+#
+# Installs the Komodo Periphery binary + systemd unit and renders the config.
+# We manage the binary/unit/config directly (rather than running upstream
+# setup-periphery.py) so the play is fully idempotent and the config is the
+# single source of truth — the upstream script would write its own config.
+
+- name: Preflight
+  tags: [always]
+  ansible.builtin.import_tasks: preflight.yml
+
+- name: Komodo Periphery — install agent
+  tags: [komodo, periphery, install]
+  block:
+    - name: Create Komodo root directory
+      ansible.builtin.file:
+        path: "{{ komodo_periphery_root_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: '0750'
+
+    - name: Read the installed Periphery version
+      ansible.builtin.command: /usr/local/bin/periphery --version
+      register: komodo_periphery_installed
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # Without force, get_url asks only for a file newer than the installed one
+    # and keeps the old binary when the wanted release was published before the
+    # last install: a rollback, or a bump merged after a host was set up.
+    - name: Install Periphery binary
+      ansible.builtin.get_url:
+        url: >-
+          https://github.com/moghtech/komodo/releases/download/v{{ komodo_periphery_version }}/periphery-x86_64
+        dest: /usr/local/bin/periphery
+        force: "{{ komodo_periphery_installed.stdout | default('') | trim != 'periphery ' ~ komodo_periphery_version }}"
+        owner: root
+        group: root
+        mode: '0755'
+      notify: restart periphery
+
+- name: Komodo Periphery — configure
+  tags: [komodo, periphery, config]
+  block:
+    # The file holds the stacks' secrets, which --diff would print.
+    - name: Render periphery.config.toml
+      ansible.builtin.template:
+        src: periphery.config.toml.j2
+        dest: "{{ komodo_periphery_root_dir }}/periphery.config.toml"
+        owner: root
+        group: root
+        mode: '0600'
+      diff: false
+      notify: restart periphery
+
+    - name: Install Periphery systemd unit
+      ansible.builtin.template:
+        src: periphery.service.j2
+        dest: /etc/systemd/system/{{ komodo_periphery_service_name }}.service
+        owner: root
+        group: root
+        mode: '0644'
+      notify:
+        - reload systemd
+        - restart periphery
+
+    - name: Enable + start Periphery
+      ansible.builtin.systemd:
+        name: "{{ komodo_periphery_service_name }}"
+        enabled: true
+        state: started
+        daemon_reload: true

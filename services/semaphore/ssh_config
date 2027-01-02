@@ -1,0 +1,7 @@
+# Mounted over the stock image's file of the same name, which turns host-key
+# checking off. known_hosts from this repo (make -C ansible ssh-known-hosts)
+# is checked as well; an unknown host such as the GitLab clone is added to
+# the first, writable file, and a key that contradicts either file fails.
+Host *
+  StrictHostKeyChecking accept-new
+  UserKnownHostsFile ~/.ssh/known_hosts /opt/semaphore/known_hosts

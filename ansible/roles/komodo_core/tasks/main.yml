@@ -1,0 +1,78 @@
+---
+# ansible/roles/komodo_core/tasks/main.yml
+#
+# Deploys Komodo Core + FerretDB v2 via docker-compose on the komodo host.
+
+- name: Preflight
+  tags: [always]
+  ansible.builtin.import_tasks: preflight.yml
+
+- name: Komodo Core — directories
+  tags: [komodo, core]
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: '0750'
+  loop:
+    - "{{ komodo_core_dir }}"
+    - "{{ komodo_core_data_dir }}"
+
+# The postgres bind-mount is created but never re-owned: initdb chowns it to
+# the image's postgres uid (999) and sets 0700, and Postgres refuses to start
+# if the mode is wider. Enforcing root:root 0750 here would fight initdb and
+# report `changed` on every run.
+#
+# ferretdb state + Core keys use named volumes (those containers run as uid
+# 1000 and must own their dirs) — declared in compose, not here.
+- name: Komodo Core — postgres data directory
+  tags: [komodo, core]
+  ansible.builtin.file:  # noqa: risky-file-permissions
+    path: "{{ komodo_core_data_dir }}/postgres"
+    state: directory
+
+- name: Komodo Core — render compose + config
+  tags: [komodo, core, config]
+  # All three files hold secrets, which --diff would print.
+  block:
+    - name: Render docker-compose.yaml
+      ansible.builtin.template:
+        src: compose.yaml.j2
+        dest: "{{ komodo_core_dir }}/docker-compose.yaml"
+        owner: root
+        group: root
+        mode: '0640'
+      diff: false
+
+    - name: Render compose.env (secrets)
+      ansible.builtin.template:
+        src: compose.env.j2
+        dest: "{{ komodo_core_dir }}/compose.env"
+        owner: root
+        group: root
+        mode: '0600'
+      diff: false
+
+    - name: Render core.config.toml (git provider, secrets)
+      ansible.builtin.template:
+        src: core.config.toml.j2
+        dest: "{{ komodo_core_dir }}/core.config.toml"
+        owner: root
+        group: root
+        mode: '0600'
+      diff: false
+      notify: recreate komodo core
+
+# Applies a changed compose file or compose.env, so it also runs with the
+# config tag; core.config.toml needs the recreate handler.
+- name: Komodo Core — deploy stack
+  tags: [komodo, core, config, deploy]
+  community.docker.docker_compose_v2:
+    project_src: "{{ komodo_core_dir }}"
+    state: present
+    # `always`, not `missing`: a republished tag (or an image pruned from the
+    # host) must still converge on the digest the pins name. `missing` only
+    # ever fetches a tag Docker has never seen, so it silently serves a stale
+    # local image and the upgrade path reports success without upgrading.
+    pull: always

@@ -1,0 +1,78 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  tasks:
+    - name: Read the latest report
+      ansible.builtin.slurp:
+        src: /var/log/os-patch/latest.json
+      register: os_patch_latest
+
+    - name: Assert the report is valid and describes this host
+      vars:
+        report: "{{ os_patch_latest.content | b64decode | from_json }}"
+      ansible.builtin.assert:
+        that:
+          - report.host == inventory_hostname
+          - report.started | length > 0
+          - report.finished | length > 0
+          - report.kernel_before | length > 0
+        success_msg: "report for {{ report.host }} is well-formed"
+
+    # Simulated against the cache the role refreshed: a skipped or failed
+    # upgrade leaves packages to install or remove.
+    - name: Simulate another upgrade
+      ansible.builtin.command: apt-get --simulate dist-upgrade
+      register: pending
+      changed_when: false
+
+    - name: Assert the role left nothing to upgrade
+      ansible.builtin.assert:
+        that:
+          - "'0 upgraded, 0 newly installed, 0 to remove' in pending.stdout"
+        fail_msg: "{{ pending.stdout }}"
+
+    - name: Install a unit that always fails
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/molecule-broken.service
+        content: |
+          [Service]
+          Type=oneshot
+          ExecStart=/bin/false
+        mode: '0644'
+
+    - name: Start it so it is listed as failed
+      ansible.builtin.systemd:
+        name: molecule-broken.service
+        state: started
+        daemon_reload: true
+      failed_when: false
+
+    - name: Run the role with the failed-unit gate on
+      block:
+        - name: Apply the role to a host with a failed unit
+          ansible.builtin.include_role:
+            name: os_patch
+          vars:
+            os_patch_verify_docker: false
+            os_patch_fail_on_failed_units: true
+
+        - name: The role should have failed
+          ansible.builtin.fail:
+            msg: a failed unit did not stop the role
+      rescue:
+        - name: The preflight gate named the failed unit
+          ansible.builtin.assert:
+            that:
+              - "'before patching' in ansible_failed_result.msg"
+              - "'molecule-broken.service' in ansible_failed_result.msg"
+
+    - name: Read the latest report after the refused run
+      ansible.builtin.slurp:
+        src: /var/log/os-patch/latest.json
+      register: os_patch_after_gate
+
+    - name: The refused run patched nothing and wrote no report
+      ansible.builtin.assert:
+        that:
+          - os_patch_after_gate.content == os_patch_latest.content

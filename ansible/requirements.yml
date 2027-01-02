@@ -1,0 +1,39 @@
+---
+# Ansible collections, installed from their GitHub source and never from
+# galaxy.ansible.com. The CI image and the laptop both install this file.
+#
+# `version` is the commit behind the release tag in the comment, because a tag
+# can be moved. Renovate updates both together (customManagers in renovate.json
+# match this exact name/type/version layout).
+#
+# Install with --no-deps: without it ansible-galaxy asks Galaxy to resolve the
+# dependencies. A collection's dependencies (`dependencies:` in its galaxy.yml)
+# therefore have to be listed here.
+
+collections:
+  # General-purpose modules (sudoers, timezone, capabilities) and the dig lookup
+  - name: https://github.com/ansible-collections/community.general.git
+    type: git
+    version: cc761228a823927e5e9e85a6d8b0683aa0269ddd # 14.1.0
+
+  # POSIX-specific modules (authorized_key)
+  - name: https://github.com/ansible-collections/ansible.posix.git
+    type: git
+    version: e98d9a0756458be1ac710988498000973889075c # 2.2.2
+
+  # Docker / docker-compose modules for the Komodo Core host deploy
+  - name: https://github.com/ansible-collections/community.docker.git
+    type: git
+    version: ade613b433b4511d918141ad926b88b5c623a207 # 5.4.2
+
+  # Dependency of community.general and community.docker; installs as
+  # community.library_inventory_filtering_v1
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    type: git
+    version: 5f70dd8678885157cb186e8b64382a30cab3e12f # 1.1.5
+
+  # Secrets from HashiCorp Vault (group_vars/all/secrets.yml); needs the
+  # hvac Python library next to ansible.
+  - name: https://github.com/ansible-collections/community.hashi_vault.git
+    type: git
+    version: 1b1698a6e065d88663c8cd460bdb1998aca00aeb # 7.1.0
